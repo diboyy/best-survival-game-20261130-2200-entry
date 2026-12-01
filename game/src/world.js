@@ -1,170 +1,240 @@
-// The island of Cinderwild: terrain, gatherables, campfires, the day/night
-// clock, and the objective chain. Everything the player gathers or builds
-// lives here; creatures and the player read it, never mutate it directly.
-import {
-  DAY_FRACTION, DAY_LENGTH, FIRE_FUEL_DRAIN, FIRE_FUEL_MAX, GATHER_RANGE,
-  WORLD_H, WORLD_W,
-} from './config.js';
+// world.js — the Vale of Ashen: terrain, gatherable nodes, built structures,
+// the day/night clock and the weather. The clock is the game's spine: the
+// same clearing is safe at noon and hunted at midnight.
+import { CONFIG } from './config.js';
+import { makeRng, range, intRange, clamp, dist } from './random.js';
 
-export const EVENT_NONE = 0;
-export const EVENT_OBJECTIVE = 1;
-
-const TREE_HP = 3;
-const ROCK_HP = 3;
-const BUSH_HP = 2;
-
-export function createWorld(rng) {
-  const state = {
-    day: 1,
-    time: 0.08, // 0..1 through the day; 0 is dawn
-    trees: [],
-    rocks: [],
-    bushes: [],
-    grass: [],
-    patches: [],
-    pond: { x: WORLD_W * 0.72, y: WORLD_H * 0.68, rx: 190, ry: 120 },
+export function createWorld(seed) {
+  const rng = makeRng(seed);
+  const world = {
+    seed,
+    rng,
+    nodes: [],
     fires: [],
-    texts: [], // floating "+1 Wood" popups: {x, y, text, life, color}
-    objective: 0, // 0 gather wood · 1 build campfire · 2 craft spear · 3 survive night · 4 survive 3 days
-    wolvesRepelled: 0,
-    gathered: 0,
-    built: 0,
+    shelters: [],
+    snares: [],
+    decorations: [],
+    // Clock
+    day: 1,
+    phase: 'day',
+    phaseT: 0,
+    // Weather: clear | rain | fog
+    weather: 'clear',
+    weatherT: 0,
+    weatherLength: 0,
+    rainedToday: false,
+    // Spawn timers
+    wolfTimer: 4,
+    wispTimer: 8,
+    boarTimer: 2,
+    message: '',
+    messageT: 0,
   };
-
-  function scatter(count, minEdge, make) {
-    for (let i = 0; i < count; i++) {
-      const x = rng.range(minEdge, WORLD_W - minEdge);
-      const y = rng.range(minEdge, WORLD_H - minEdge);
-      // Keep the pond clear of gatherables.
-      const dx = (x - state.pond.x) / (state.pond.rx + 40);
-      const dy = (y - state.pond.y) / (state.pond.ry + 40);
-      if (dx * dx + dy * dy < 1) continue;
-      make(x, y);
-    }
-  }
-
-  scatter(46, 60, (x, y) => state.trees.push({ x, y, hp: TREE_HP, maxHp: TREE_HP, sway: rng.range(0, 6.28) }));
-  scatter(30, 60, (x, y) => state.rocks.push({ x, y, hp: ROCK_HP, maxHp: ROCK_HP, r: rng.range(14, 22), rot: rng.range(0, 6.28) }));
-  scatter(26, 60, (x, y) => state.bushes.push({ x, y, hp: BUSH_HP, maxHp: BUSH_HP }));
-  scatter(220, 40, (x, y) => state.grass.push({ x, y, kind: rng.int(0, 2) }));
-  scatter(26, 80, (x, y) => state.patches.push({ x, y, rx: rng.range(50, 130), ry: rng.range(30, 80), tone: rng.int(0, 2) }));
-
-  function isNight() { return state.time >= DAY_FRACTION; }
-  function daylight() {
-    // 1 at noon, 0 at deep night; smooth at the edges so dusk reads on screen.
-    if (state.time < DAY_FRACTION) {
-      const t = state.time / DAY_FRACTION;
-      return 0.55 + 0.45 * Math.sin(Math.PI * Math.min(1, t * 1.15));
-    }
-    const t = (state.time - DAY_FRACTION) / (1 - DAY_FRACTION);
-    return Math.max(0, 0.45 * Math.cos(Math.PI * Math.min(1, t * 1.1)));
-  }
-
-  function addText(x, y, text, color) {
-    state.texts.push({ x, y, text, life: 1.1, color });
-    if (state.texts.length > 24) state.texts.shift();
-  }
-
-  function nearestNode(x, y) {
-    let best = null;
-    let bestD = GATHER_RANGE + 26;
-    const consider = (list, kind) => {
-      for (const node of list) {
-        const d = Math.hypot(node.x - x, node.y - y);
-        if (d < bestD) { bestD = d; best = { node, kind }; }
-      }
-    };
-    consider(state.trees, 'wood');
-    consider(state.rocks, 'stone');
-    consider(state.bushes, 'berry');
-    return best;
-  }
-
-  // Harvest the nearest gatherable (or refuel a fire). Returns what happened.
-  function gather(x, y, inv) {
-    for (const fire of state.fires) {
-      if (Math.hypot(fire.x - x, fire.y - y) < 70 && inv.wood > 0) {
-        inv.wood -= 1;
-        fire.fuel = Math.min(FIRE_FUEL_MAX, fire.fuel + 35);
-        addText(fire.x, fire.y - 30, '+firewood', '#ffb347');
-        return { kind: 'fuel' };
-      }
-    }
-    const hit = nearestNode(x, y);
-    if (!hit) return null;
-    hit.node.hp -= 1;
-    const yieldName = hit.kind === 'wood' ? 'wood' : hit.kind === 'stone' ? 'stone' : 'berry';
-    inv[yieldName] += 1;
-    state.gathered += 1;
-    addText(hit.node.x, hit.node.y - 24, `+1 ${yieldName === 'berry' ? 'Berries' : yieldName[0].toUpperCase() + yieldName.slice(1)}`, '#ffe9a8');
-    if (hit.node.hp <= 0) {
-      const list = hit.kind === 'wood' ? state.trees : hit.kind === 'stone' ? state.rocks : state.bushes;
-      const idx = list.indexOf(hit.node);
-      if (idx >= 0) list.splice(idx, 1);
-    }
-    if (state.objective === 0 && inv.wood >= 5 && inv.stone >= 3) state.objective = 1;
-    return { kind: yieldName };
-  }
-
-  function addFire(x, y) {
-    const fire = { x, y, fuel: FIRE_FUEL_MAX, flicker: 0 };
-    state.fires.push(fire);
-    state.built += 1;
-    if (state.objective === 1) state.objective = 2;
-    addText(x, y - 34, 'Campfire built!', '#ffb347');
-    return fire;
-  }
-
-  function nearestFire(x, y, range) {
-    let best = null;
-    let bestD = range;
-    for (const fire of state.fires) {
-      if (fire.fuel <= 0) continue;
-      const d = Math.hypot(fire.x - x, fire.y - y);
-      if (d < bestD) { bestD = d; best = fire; }
-    }
-    return best;
-  }
-
-  function step(dt) {
-    state.time += dt / DAY_LENGTH;
-    if (state.time >= 1) {
-      state.time -= 1;
-      state.day += 1;
-      // Dawn regrows a little of the island so day 2 and 3 stay playable.
-      for (let i = 0; i < 6; i++) {
-        state.trees.push({ x: rng.range(60, WORLD_W - 60), y: rng.range(60, WORLD_H - 60), hp: TREE_HP, maxHp: TREE_HP, sway: rng.range(0, 6.28) });
-        state.bushes.push({ x: rng.range(60, WORLD_W - 60), y: rng.range(60, WORLD_H - 60), hp: BUSH_HP, maxHp: BUSH_HP });
-      }
-      if (state.objective === 3) state.objective = 4;
-    }
-    for (const fire of state.fires) {
-      fire.fuel = Math.max(0, fire.fuel - FIRE_FUEL_DRAIN * dt);
-      fire.flicker = Math.sin(performance.now() / 90 + fire.x) * 0.5 + 0.5;
-    }
-    for (const text of state.texts) { text.y -= 22 * dt; text.life -= dt; }
-    state.texts = state.texts.filter((t) => t.life > 0);
-    if (isNight() && state.objective === 2) state.objective = 3;
-  }
-
-  function reset() {
-    state.day = 1;
-    state.time = 0.08;
-    state.fires = [];
-    state.texts = [];
-    state.objective = 0;
-    state.wolvesRepelled = 0;
-    state.gathered = 0;
-    state.built = 0;
-  }
-
-  return { state, isNight, daylight, nearestNode, gather, addFire, nearestFire, addText, step, reset };
+  scatterNodes(world, rng);
+  scatterDecor(world, rng);
+  return world;
 }
 
-export const OBJECTIVES = [
-  'Gather 5 Wood and 3 Stone  (walk to a tree or rock, press E)',
-  'Build a campfire before dark  (press 1: 5 Wood + 3 Stone)',
-  'Craft an Ember Spear  (press 2: 3 Wood + 2 Fiber)',
-  'Night falls — stay in the firelight, drive the wolves off!',
-  'Survive 3 days to win — gather, eat, keep the fire alive',
-];
+function farEnough(world, x, y, min) {
+  return world.nodes.every((n) => dist(n.x, n.y, x, y) > min);
+}
+
+function scatterNodes(world, rng) {
+  const W = CONFIG.worldWidth;
+  const H = CONFIG.worldHeight;
+  const place = (kind, count, minGap) => {
+    let placed = 0;
+    let tries = 0;
+    while (placed < count && tries < count * 40) {
+      tries++;
+      const x = range(rng, 90, W - 90);
+      const y = range(rng, 90, H - 90);
+      if (!farEnough(world, x, y, minGap)) continue;
+      world.nodes.push(makeNode(kind, x, y, rng));
+      placed++;
+    }
+  };
+  place('tree', 46, 70);
+  place('rock', 30, 80);
+  place('bush', 26, 70);
+  place('fiber', 30, 60);
+  place('mushroom', 22, 70);
+  place('thorn', 14, 110);
+}
+
+function makeNode(kind, x, y, rng) {
+  const base = { kind, x, y, hp: 1, maxHp: 1, sway: rng() * Math.PI * 2, size: range(rng, 0.85, 1.2) };
+  if (kind === 'tree') { base.hp = CONFIG.gatherHitsTree; base.maxHp = CONFIG.gatherHitsTree; }
+  if (kind === 'rock') { base.hp = CONFIG.gatherHitsRock; base.maxHp = CONFIG.gatherHitsRock; }
+  return base;
+}
+
+function scatterDecor(world, rng) {
+  const W = CONFIG.worldWidth;
+  const H = CONFIG.worldHeight;
+  for (let i = 0; i < 90; i++) {
+    world.decorations.push({
+      kind: i % 3 === 0 ? 'flower' : i % 3 === 1 ? 'grass' : 'pebble',
+      x: range(rng, 40, W - 40),
+      y: range(rng, 40, H - 40),
+      s: range(rng, 0.7, 1.4),
+      tone: intRange(rng, 0, 2),
+    });
+  }
+  // A still pond in the north-east, a landmark the player can navigate by.
+  world.pond = { x: W - 420, y: 300, rx: 220, ry: 130 };
+}
+
+export function phaseLength(phase) {
+  if (phase === 'day') return CONFIG.dayLength;
+  if (phase === 'dusk') return CONFIG.duskLength;
+  if (phase === 'night') return CONFIG.nightLength;
+  return CONFIG.dawnLength;
+}
+
+export function isNight(world) {
+  return world.phase === 'night' || world.phase === 'dusk';
+}
+
+export function isDay(world) {
+  return world.phase === 'day' || world.phase === 'dawn';
+}
+
+// Daylight 0..1: 1 at noon, ~0.12 at deep night. Drives the lighting pass.
+export function daylight(world) {
+  const f = world.phaseT / phaseLength(world.phase);
+  if (world.phase === 'day') return 1 - 0.15 * f;
+  if (world.phase === 'dusk') return 0.85 - 0.68 * f;
+  if (world.phase === 'night') return 0.17 + 0.05 * Math.sin(f * Math.PI);
+  return 0.22 + 0.75 * f; // dawn
+}
+
+export function setMessage(world, text) {
+  world.message = text;
+  world.messageT = 4;
+}
+
+// Advance the clock, roll weather, regrow a few nodes at dawn.
+export function updateWorld(world, dt, state) {
+  world.phaseT += dt;
+  if (world.messageT > 0) world.messageT -= dt;
+  const len = phaseLength(world.phase);
+  if (world.phaseT >= len) {
+    world.phaseT = 0;
+    if (world.phase === 'day') world.phase = 'dusk';
+    else if (world.phase === 'dusk') { world.phase = 'night'; onNightfall(world, state); }
+    else if (world.phase === 'night') { world.phase = 'dawn'; onDawn(world, state); }
+    else {
+      world.phase = 'day';
+      world.day += 1;
+      world.rainedToday = false;
+      if (world.day > CONFIG.daysToWin) state.mode = 'win';
+    }
+  }
+
+  // Weather: rain can start on day 2+, fog rolls in at dawn.
+  if (world.weatherT > 0) {
+    world.weatherT -= dt;
+    if (world.weatherT <= 0) world.weather = 'clear';
+  } else if (world.phase === 'dawn') {
+    world.weather = 'fog';
+    world.weatherT = 8;
+  } else if (world.day >= 2 && world.phase === 'day' && !world.rainedToday && world.rng() < 0.004 * dt * 60) {
+    startRain(world);
+  }
+
+  // Campfire fuel burns; rain doubles the burn.
+  const drain = world.weather === 'rain' ? CONFIG.rainFireDrainMultiplier : 1;
+  for (const fire of world.fires) {
+    if (fire.fuel > 0) fire.fuel = Math.max(0, fire.fuel - dt * drain);
+  }
+  // Regrow a little of the Vale each dawn so day 2 and 3 stay playable.
+  if (world.phase === 'dawn' && world.phaseT < dt + 0.01) regrow(world);
+}
+
+function onNightfall(world, state) {
+  setMessage(world, 'Night falls — the Gloomwolves are hunting. Stay in the light!');
+  state.audio?.howl();
+  world.wolfTimer = 3;
+  world.wispTimer = 6;
+  if (world.day >= 2 && !world.rainedToday && world.rng() < CONFIG.rainChancePerDay) {
+    // Rain sometimes follows the night into the next day.
+    world.rainedToday = true;
+  }
+}
+
+function onDawn(world, state) {
+  setMessage(world, `Dawn of day ${world.day + 1} — you survived the night.`);
+  state.audio?.dawn();
+}
+
+function startRain(world) {
+  world.weather = 'rain';
+  world.weatherLength = range(world.rng, CONFIG.rainMinLength, CONFIG.rainMaxLength);
+  world.weatherT = world.weatherLength;
+  world.rainedToday = true;
+  setMessage(world, 'Rain rolls in — fires burn twice as fast. Shelter helps.');
+}
+
+function regrow(world) {
+  const rng = world.rng;
+  const kinds = ['tree', 'bush', 'fiber', 'mushroom'];
+  for (let i = 0; i < 8; i++) {
+    const kind = kinds[Math.floor(rng() * kinds.length)];
+    const x = range(rng, 90, CONFIG.worldWidth - 90);
+    const y = range(rng, 90, CONFIG.worldHeight - 90);
+    if (farEnough(world, x, y, 60)) world.nodes.push(makeNode(kind, x, y, rng));
+  }
+  // Worn nodes recover a hit so the island never runs dry.
+  for (const n of world.nodes) {
+    if (n.hp < n.maxHp && rng() < 0.5) n.hp += 1;
+  }
+}
+
+// Nearest node of any gatherable kind within gather range of (x, y).
+export function nearestNode(world, x, y, maxDist) {
+  let best = null;
+  let bestD = maxDist;
+  for (const n of world.nodes) {
+    if (n.kind === 'thorn') continue;
+    const d = dist(n.x, n.y, x, y);
+    if (d < bestD) { best = n; bestD = d; }
+  }
+  return best;
+}
+
+export function nearestFire(world, x, y, maxDist) {
+  let best = null;
+  let bestD = maxDist;
+  for (const f of world.fires) {
+    if (f.fuel <= 0) continue;
+    const d = dist(f.x, f.y, x, y);
+    if (d < bestD) { best = f; bestD = d; }
+  }
+  return best;
+}
+
+export function nearestShelter(world, x, y, maxDist) {
+  let best = null;
+  let bestD = maxDist;
+  for (const s of world.shelters) {
+    const d = dist(s.x, s.y, x, y);
+    if (d < bestD) { best = s; bestD = d; }
+  }
+  return best;
+}
+
+// Is (x, y) inside any lit fire's glow? Wolves will not enter it.
+export function insideFirelight(world, x, y) {
+  for (const f of world.fires) {
+    if (f.fuel > 0 && dist(f.x, f.y, x, y) < CONFIG.fireLightRadius * 0.82) return true;
+  }
+  return false;
+}
+
+export function clampToWorld(x, y, r) {
+  return {
+    x: clamp(x, r, CONFIG.worldWidth - r),
+    y: clamp(y, r, CONFIG.worldHeight - r),
+  };
+}
