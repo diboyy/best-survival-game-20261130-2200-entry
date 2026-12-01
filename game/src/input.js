@@ -1,36 +1,29 @@
-// input.js — keyboard + mouse state, with edge-triggered "just pressed" keys
-// so a tap of E gathers once and a tap of Space swings once.
+// input.js — keyboard + mouse, edge-triggered presses. Keys are read by
+// their code (KeyW, Space, Tab …) so layouts do not matter.
 export function createInput() {
   return {
-    keys: {},
-    pressed: {},
-    mouse: { x: 0, y: 0, down: false, clicked: false },
+    keys: new Set(),
+    pressed: new Set(),
+    mouse: { x: 0, y: 0, clicked: false, down: false },
   };
 }
 
 export function bindInput(input, canvas) {
-  const down = (e) => {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab', ' '].includes(e.key)) e.preventDefault();
-    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if (!input.keys[k]) input.pressed[k] = true;
-    input.keys[k] = true;
-  };
-  const up = (e) => {
-    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    input.keys[k] = false;
-  };
-  window.addEventListener('keydown', down);
-  window.addEventListener('keyup', up);
-  window.addEventListener('blur', () => {
-    input.keys = {};
+  window.addEventListener('keydown', (event) => {
+    if (event.code === 'Tab') event.preventDefault();
+    if (!event.repeat) input.pressed.add(event.code);
+    input.keys.add(event.code);
   });
-  canvas.addEventListener('mousemove', (e) => {
-    const r = canvas.getBoundingClientRect();
-    input.mouse.x = ((e.clientX - r.left) / r.width) * 1280;
-    input.mouse.y = ((e.clientY - r.top) / r.height) * 720;
+  window.addEventListener('keyup', (event) => {
+    input.keys.delete(event.code);
   });
-  canvas.addEventListener('mousedown', (e) => {
-    if (e.button === 0) {
+  canvas.addEventListener('mousemove', (event) => {
+    const rect = canvas.getBoundingClientRect();
+    input.mouse.x = (event.clientX - rect.left) * (canvas.width / rect.width);
+    input.mouse.y = (event.clientY - rect.top) * (canvas.height / rect.height);
+  });
+  canvas.addEventListener('mousedown', (event) => {
+    if (event.button === 0) {
       input.mouse.down = true;
       input.mouse.clicked = true;
     }
@@ -38,17 +31,22 @@ export function bindInput(input, canvas) {
   window.addEventListener('mouseup', () => {
     input.mouse.down = false;
   });
+  window.addEventListener('blur', () => {
+    input.keys.clear();
+    input.mouse.down = false;
+  });
 }
 
-export function isDown(input, ...keys) {
-  return keys.some((k) => input.keys[k]);
+export function isDown(input, code) {
+  return input.keys.has(code);
 }
 
-export function wasPressed(input, ...keys) {
-  return keys.some((k) => input.pressed[k]);
+export function wasPressed(input, code) {
+  return input.pressed.has(code);
 }
 
+// Call once at the end of every frame: a press counts for exactly one frame.
 export function endFrame(input) {
-  input.pressed = {};
+  input.pressed.clear();
   input.mouse.clicked = false;
 }
