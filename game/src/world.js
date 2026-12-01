@@ -1,240 +1,230 @@
-// world.js — the Vale of Ashen: terrain, gatherable nodes, built structures,
-// the day/night clock and the weather. The clock is the game's spine: the
-// same clearing is safe at noon and hunted at midnight.
+// world.js — the Hollow itself: terrain, gatherable nodes, the pond, the
+// day/night clock, and the weather system. Weather is rolled once per phase
+// from the seeded RNG, and it changes what is safe: rain drowns fires and
+// fills collectors, fog hides the hunt, a storm drains warmth and throws
+// lightning that can set a tree alight — or strike the open ground.
 import { CONFIG } from './config.js';
-import { makeRng, range, intRange, clamp, dist } from './random.js';
+import { mulberry32 } from './random.js';
 
-export function createWorld(seed) {
-  const rng = makeRng(seed);
-  const world = {
-    seed,
-    rng,
-    nodes: [],
-    fires: [],
-    shelters: [],
-    snares: [],
-    decorations: [],
-    // Clock
-    day: 1,
-    phase: 'day',
-    phaseT: 0,
-    // Weather: clear | rain | fog
-    weather: 'clear',
-    weatherT: 0,
-    weatherLength: 0,
-    rainedToday: false,
-    // Spawn timers
-    wolfTimer: 4,
-    wispTimer: 8,
-    boarTimer: 2,
-    message: '',
-    messageT: 0,
-  };
-  scatterNodes(world, rng);
-  scatterDecor(world, rng);
-  return world;
-}
+export const PHASE_DAY = 'day';
+export const PHASE_DUSK = 'dusk';
+export const PHASE_NIGHT = 'night';
+export const PHASE_DAWN = 'dawn';
 
-function farEnough(world, x, y, min) {
-  return world.nodes.every((n) => dist(n.x, n.y, x, y) > min);
-}
+export const WEATHER_CLEAR = 'clear';
+export const WEATHER_RAIN = 'rain';
+export const WEATHER_FOG = 'fog';
+export const WEATHER_STORM = 'storm';
 
-function scatterNodes(world, rng) {
-  const W = CONFIG.worldWidth;
-  const H = CONFIG.worldHeight;
-  const place = (kind, count, minGap) => {
-    let placed = 0;
-    let tries = 0;
-    while (placed < count && tries < count * 40) {
-      tries++;
-      const x = range(rng, 90, W - 90);
-      const y = range(rng, 90, H - 90);
-      if (!farEnough(world, x, y, minGap)) continue;
-      world.nodes.push(makeNode(kind, x, y, rng));
-      placed++;
-    }
-  };
-  place('tree', 46, 70);
-  place('rock', 30, 80);
-  place('bush', 26, 70);
-  place('fiber', 30, 60);
-  place('mushroom', 22, 70);
-  place('thorn', 14, 110);
-}
+const NODE_KINDS = [
+  ['tree', 46], ['rock', 30], ['bush', 26], ['fiber', 24],
+  ['mushroom', 14], ['herb', 12],
+];
 
-function makeNode(kind, x, y, rng) {
-  const base = { kind, x, y, hp: 1, maxHp: 1, sway: rng() * Math.PI * 2, size: range(rng, 0.85, 1.2) };
-  if (kind === 'tree') { base.hp = CONFIG.gatherHitsTree; base.maxHp = CONFIG.gatherHitsTree; }
-  if (kind === 'rock') { base.hp = CONFIG.gatherHitsRock; base.maxHp = CONFIG.gatherHitsRock; }
-  return base;
-}
-
-function scatterDecor(world, rng) {
-  const W = CONFIG.worldWidth;
-  const H = CONFIG.worldHeight;
-  for (let i = 0; i < 90; i++) {
-    world.decorations.push({
-      kind: i % 3 === 0 ? 'flower' : i % 3 === 1 ? 'grass' : 'pebble',
-      x: range(rng, 40, W - 40),
-      y: range(rng, 40, H - 40),
-      s: range(rng, 0.7, 1.4),
-      tone: intRange(rng, 0, 2),
+function scatter(rng, count, margin) {
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push({
+      x: margin + rng() * (CONFIG.worldWidth - margin * 2),
+      y: margin + rng() * (CONFIG.worldHeight - margin * 2),
     });
   }
-  // A still pond in the north-east, a landmark the player can navigate by.
-  world.pond = { x: W - 420, y: 300, rx: 220, ry: 130 };
+  return out;
 }
 
-export function phaseLength(phase) {
-  if (phase === 'day') return CONFIG.dayLength;
-  if (phase === 'dusk') return CONFIG.duskLength;
-  if (phase === 'night') return CONFIG.nightLength;
-  return CONFIG.dawnLength;
+export function createWorld(seed) {
+  const rng = mulberry32(seed);
+  const nodes = [];
+  for (const [kind, count] of NODE_KINDS) {
+    for (const p of scatter(rng, count, 90)) {
+      const hits = kind === 'tree' ? CONFIG.gatherHitsTree
+        : kind === 'rock' ? CONFIG.gatherHitsRock
+        : 1;
+      nodes.push({ kind, x: p.x, y: p.y, hits, maxHits: hits, sway: rng() * Math.PI * 2, id: nodes.length });
+    }
+  }
+  // The pond: the only free water in the Hollow. Croakers live by it.
+  const pond = { x: CONFIG.worldWidth * 0.72, y: CONFIG.worldHeight * 0.62, r: 150 };
+  // A few flint-bearing rocks are marked at spawn; flint arms the lance.
+  for (let i = 0; i < 6; i += 1) {
+    const rock = nodes.filter((n) => n.kind === 'rock')[i * 4];
+    if (rock) rock.flint = true;
+  }
+  return {
+    seed,
+    rng,
+    nodes,
+    pond,
+    fires: [],
+    shelters: [],
+    palisades: [],
+    spikes: [],
+    collectors: [],
+    snares: [],
+    day: 1,
+    phase: PHASE_DAY,
+    phaseT: 0,
+    phaseLen: CONFIG.dayLength,
+    weather: WEATHER_CLEAR,
+    weatherT: 0,
+    nextWeather: WEATHER_CLEAR,
+    rainDrops: [],
+    lightningT: 0,
+    lightningX: 0,
+    lightningY: 0,
+    flash: 0,
+    message: '',
+    messageT: 0,
+    rain: 0,
+  };
+}
+
+function rollWeather(world) {
+  const rng = world.rng;
+  const stormW = world.day >= 2 ? CONFIG.weatherStormWeightDay2 : 0;
+  const total = CONFIG.weatherClearWeight + CONFIG.weatherRainWeight
+    + CONFIG.weatherFogWeight + stormW;
+  let roll = rng() * total;
+  if ((roll -= CONFIG.weatherClearWeight) < 0) return WEATHER_CLEAR;
+  if ((roll -= CONFIG.weatherRainWeight) < 0) return WEATHER_RAIN;
+  if ((roll -= CONFIG.weatherFogWeight) < 0) return WEATHER_FOG;
+  return WEATHER_STORM;
+}
+
+export function setMessage(world, text, seconds) {
+  world.message = text;
+  world.messageT = seconds || 5;
+}
+
+function advancePhase(world) {
+  if (world.phase === PHASE_DAY) {
+    world.phase = PHASE_DUSK;
+    world.phaseLen = CONFIG.duskLength;
+    setMessage(world, 'Dusk — the Hollow stirs. Get to your fire.', 6);
+  } else if (world.phase === PHASE_DUSK) {
+    world.phase = PHASE_NIGHT;
+    world.phaseLen = CONFIG.nightLength;
+    setMessage(world, 'Night falls — wolves hunt, wisps drift. Stay in the light!', 6);
+  } else if (world.phase === PHASE_NIGHT) {
+    world.phase = PHASE_DAWN;
+    world.phaseLen = CONFIG.dawnLength;
+    setMessage(world, `Dawn of day ${world.day + 1} — you survived the night.`, 6);
+  } else {
+    world.day += 1;
+    world.phase = PHASE_DAY;
+    world.phaseLen = CONFIG.dayLength;
+    setMessage(world, `Day ${world.day} — gather, build, and be ready for dark.`, 6);
+  }
+  world.phaseT = 0;
+  world.weather = world.nextWeather;
+  world.nextWeather = rollWeather(world);
+  world.weatherT = 0;
+  if (world.weather === WEATHER_RAIN || world.weather === WEATHER_STORM) {
+    for (const c of world.collectors) {
+      c.water = Math.min(CONFIG.collectorMax, c.water + CONFIG.collectorRainFill);
+    }
+    if (world.weather === WEATHER_RAIN) setMessage(world, 'Rain — fires burn twice as fast, but the collector is filling.', 5);
+    if (world.weather === WEATHER_STORM) setMessage(world, 'STORM — lightning, cold wind. Shelter or fire, now.', 6);
+  }
+  if (world.weather === WEATHER_FOG) setMessage(world, 'Fog rolls in — you will not see them coming.', 5);
+}
+
+export function phaseProgress(world) {
+  return Math.min(1, world.phaseT / world.phaseLen);
 }
 
 export function isNight(world) {
-  return world.phase === 'night' || world.phase === 'dusk';
+  return world.phase === PHASE_NIGHT;
 }
 
-export function isDay(world) {
-  return world.phase === 'day' || world.phase === 'dawn';
+export function fireBurnMultiplier(world) {
+  if (world.weather === WEATHER_STORM) return 3;
+  if (world.weather === WEATHER_RAIN) return 2;
+  return 1;
 }
 
-// Daylight 0..1: 1 at noon, ~0.12 at deep night. Drives the lighting pass.
-export function daylight(world) {
-  const f = world.phaseT / phaseLength(world.phase);
-  if (world.phase === 'day') return 1 - 0.15 * f;
-  if (world.phase === 'dusk') return 0.85 - 0.68 * f;
-  if (world.phase === 'night') return 0.17 + 0.05 * Math.sin(f * Math.PI);
-  return 0.22 + 0.75 * f; // dawn
-}
-
-export function setMessage(world, text) {
-  world.message = text;
-  world.messageT = 4;
-}
-
-// Advance the clock, roll weather, regrow a few nodes at dawn.
 export function updateWorld(world, dt, state) {
   world.phaseT += dt;
+  world.weatherT += dt;
   if (world.messageT > 0) world.messageT -= dt;
-  const len = phaseLength(world.phase);
-  if (world.phaseT >= len) {
-    world.phaseT = 0;
-    if (world.phase === 'day') world.phase = 'dusk';
-    else if (world.phase === 'dusk') { world.phase = 'night'; onNightfall(world, state); }
-    else if (world.phase === 'night') { world.phase = 'dawn'; onDawn(world, state); }
-    else {
-      world.phase = 'day';
-      world.day += 1;
-      world.rainedToday = false;
-      if (world.day > CONFIG.daysToWin) state.mode = 'win';
+  if (world.flash > 0) world.flash = Math.max(0, world.flash - dt * 2.2);
+  if (world.phaseT >= world.phaseLen) advancePhase(world);
+
+  // Rain / storm drops drift across the view for the renderer.
+  if (world.weather === WEATHER_RAIN || world.weather === WEATHER_STORM) {
+    world.rain = Math.min(1, world.rain + dt);
+    if (world.rainDrops.length < 90 && Math.random() < 0.6) {
+      world.rainDrops.push({
+        x: Math.random() * CONFIG.viewWidth,
+        y: -10,
+        s: 520 + Math.random() * 260,
+        drift: world.weather === WEATHER_STORM ? 260 : 60,
+      });
+    }
+  } else {
+    world.rain = Math.max(0, world.rain - dt);
+  }
+  for (const d of world.rainDrops) {
+    d.y += d.s * dt;
+    d.x += d.drift * dt;
+  }
+  world.rainDrops = world.rainDrops.filter((d) => d.y < CONFIG.viewHeight + 20 && d.x < CONFIG.viewWidth + 40);
+
+  // Storm lightning: every few seconds a bolt hits somewhere near the
+  // player. In the open it hurts; a tree it hits catches fire.
+  if (world.weather === WEATHER_STORM) {
+    world.lightningT -= dt;
+    if (world.lightningT <= 0) {
+      world.lightningT = 4 + Math.random() * 5;
+      const px = state.player.x;
+      const py = state.player.y;
+      world.lightningX = px + (Math.random() - 0.5) * 900;
+      world.lightningY = py + (Math.random() - 0.5) * 600;
+      world.flash = 1;
+      if (state.audio) state.audioThunder = true;
+      const dx = world.lightningX - px;
+      const dy = world.lightningY - py;
+      if (dx * dx + dy * dy < 90 * 90) {
+        state.player.health -= 14;
+        state.player.hurtT = 0.6;
+        setMessage(world, 'Lightning struck beside you!', 3);
+      } else {
+        // A tree near the strike catches fire and becomes a new campfire.
+        let best = null;
+        let bestD = 1e9;
+        for (const n of world.nodes) {
+          if (n.kind !== 'tree') continue;
+          const ddx = n.x - world.lightningX;
+          const ddy = n.y - world.lightningY;
+          const d = ddx * ddx + ddy * ddy;
+          if (d < bestD) { bestD = d; best = n; }
+        }
+        if (best && bestD < 160 * 160) {
+          world.nodes = world.nodes.filter((n) => n !== best);
+          world.fires.push({ x: best.x, y: best.y, fuel: 90, flicker: 0 });
+          setMessage(world, 'Lightning set a tree ablaze — a new fire burns.', 4);
+        }
+      }
     }
   }
 
-  // Weather: rain can start on day 2+, fog rolls in at dawn.
-  if (world.weatherT > 0) {
-    world.weatherT -= dt;
-    if (world.weatherT <= 0) world.weather = 'clear';
-  } else if (world.phase === 'dawn') {
-    world.weather = 'fog';
-    world.weatherT = 8;
-  } else if (world.day >= 2 && world.phase === 'day' && !world.rainedToday && world.rng() < 0.004 * dt * 60) {
-    startRain(world);
-  }
-
-  // Campfire fuel burns; rain doubles the burn.
-  const drain = world.weather === 'rain' ? CONFIG.rainFireDrainMultiplier : 1;
-  for (const fire of world.fires) {
-    if (fire.fuel > 0) fire.fuel = Math.max(0, fire.fuel - dt * drain);
-  }
-  // Regrow a little of the Vale each dawn so day 2 and 3 stay playable.
-  if (world.phase === 'dawn' && world.phaseT < dt + 0.01) regrow(world);
-}
-
-function onNightfall(world, state) {
-  setMessage(world, 'Night falls — the Gloomwolves are hunting. Stay in the light!');
-  state.audio?.howl();
-  world.wolfTimer = 3;
-  world.wispTimer = 6;
-  if (world.day >= 2 && !world.rainedToday && world.rng() < CONFIG.rainChancePerDay) {
-    // Rain sometimes follows the night into the next day.
-    world.rainedToday = true;
-  }
-}
-
-function onDawn(world, state) {
-  setMessage(world, `Dawn of day ${world.day + 1} — you survived the night.`);
-  state.audio?.dawn();
-}
-
-function startRain(world) {
-  world.weather = 'rain';
-  world.weatherLength = range(world.rng, CONFIG.rainMinLength, CONFIG.rainMaxLength);
-  world.weatherT = world.weatherLength;
-  world.rainedToday = true;
-  setMessage(world, 'Rain rolls in — fires burn twice as fast. Shelter helps.');
-}
-
-function regrow(world) {
-  const rng = world.rng;
-  const kinds = ['tree', 'bush', 'fiber', 'mushroom'];
-  for (let i = 0; i < 8; i++) {
-    const kind = kinds[Math.floor(rng() * kinds.length)];
-    const x = range(rng, 90, CONFIG.worldWidth - 90);
-    const y = range(rng, 90, CONFIG.worldHeight - 90);
-    if (farEnough(world, x, y, 60)) world.nodes.push(makeNode(kind, x, y, rng));
-  }
-  // Worn nodes recover a hit so the island never runs dry.
-  for (const n of world.nodes) {
-    if (n.hp < n.maxHp && rng() < 0.5) n.hp += 1;
-  }
-}
-
-// Nearest node of any gatherable kind within gather range of (x, y).
-export function nearestNode(world, x, y, maxDist) {
-  let best = null;
-  let bestD = maxDist;
-  for (const n of world.nodes) {
-    if (n.kind === 'thorn') continue;
-    const d = dist(n.x, n.y, x, y);
-    if (d < bestD) { best = n; bestD = d; }
-  }
-  return best;
-}
-
-export function nearestFire(world, x, y, maxDist) {
-  let best = null;
-  let bestD = maxDist;
+  // Fires burn down; rain and storm burn them faster. A dead fire is gone.
+  const burn = fireBurnMultiplier(world);
   for (const f of world.fires) {
-    if (f.fuel <= 0) continue;
-    const d = dist(f.x, f.y, x, y);
-    if (d < bestD) { best = f; bestD = d; }
+    f.fuel -= dt * burn;
+    f.flicker += dt * 7;
   }
-  return best;
-}
+  world.fires = world.fires.filter((f) => f.fuel > 0);
 
-export function nearestShelter(world, x, y, maxDist) {
-  let best = null;
-  let bestD = maxDist;
-  for (const s of world.shelters) {
-    const d = dist(s.x, s.y, x, y);
-    if (d < bestD) { best = s; bestD = d; }
+  // A lit torch burns down faster in rain.
+  const p = state.player;
+  if (p.torchLit) {
+    p.torchFuel -= dt * (world.weather === WEATHER_RAIN || world.weather === WEATHER_STORM
+      ? CONFIG.torchRainBurnMultiplier : 1);
+    if (p.torchFuel <= 0) {
+      p.torchLit = false;
+      p.torchFuel = 0;
+      setMessage(world, 'Your torch guttered out.', 3);
+    }
   }
-  return best;
-}
-
-// Is (x, y) inside any lit fire's glow? Wolves will not enter it.
-export function insideFirelight(world, x, y) {
-  for (const f of world.fires) {
-    if (f.fuel > 0 && dist(f.x, f.y, x, y) < CONFIG.fireLightRadius * 0.82) return true;
-  }
-  return false;
-}
-
-export function clampToWorld(x, y, r) {
-  return {
-    x: clamp(x, r, CONFIG.worldWidth - r),
-    y: clamp(y, r, CONFIG.worldHeight - r),
-  };
 }
