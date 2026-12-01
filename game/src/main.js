@@ -1,200 +1,158 @@
-// Emberfall boot and the one loop: input is read every frame, the world
-// advances in fixed 1/60 s steps (several in a slow frame, none in a fast
-// one), and the renderer paints what is there. The game moves between five
-// screens: title, play, paused, game over and victory.
-//
-// ?seed=N fixes the island. ?shot=title|day|night|craft (with &seed=N) stages
-// that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, DAYS_TO_WIN, STEP, VIEW_H, VIEW_W } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld } from './world.js';
-import {
-  ACTION_CONFIRM, ACTION_CRAFT_FIRE, ACTION_CRAFT_MEAL, ACTION_CRAFT_MENU,
-  ACTION_CRAFT_SPEAR, ACTION_EAT_BERRY, ACTION_EAT_MEAL, ACTION_GATHER,
-  ACTION_MUTE, ACTION_PAUSE, ACTION_SWING, createInput,
-} from './input.js';
-import { createPlayer } from './player.js';
-import { createWolves } from './creatures.js';
-import { createRenderer } from './render.js';
+// main.js — boot and the 60fps loop for Ashen Vale. The state object is the
+// one thing every module shares: world, player, creatures, camera, input,
+// audio, particles and floating text.
+import { CONFIG } from './config.js';
+import { createWorld, updateWorld } from './world.js';
+import { createPlayer, updatePlayer } from './player.js';
+import { updateSpawns, updateCreatures, updateBolts } from './creatures.js';
+import { render, updateCamera } from './render.js';
 import { drawHUD } from './hud.js';
 import { createAudio } from './audio.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { createInput, bindInput, wasPressed, endFrame } from './input.js';
+import { applyShot } from './shots.js';
 
 const canvas = document.getElementById('game');
-canvas.width = VIEW_W;
-canvas.height = VIEW_H;
-const status = document.getElementById('status');
+const ctx = canvas.getContext('2d');
+canvas.width = CONFIG.viewWidth;
+canvas.height = CONFIG.viewHeight;
 
-const rng = createRandom(seed);
-const world = createWorld(rng);
-const player = createPlayer(world);
-const wolves = createWolves(world, rng);
-const renderer = createRenderer(canvas);
-const audio = createAudio();
-const game = { world, player, wolves };
+const params = new URLSearchParams(window.location.search);
+const seed = Number(params.get('seed') || '20261130');
+const shotName = params.get('shot');
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+function newState() {
+  const world = createWorld(seed);
+  const player = createPlayer(CONFIG.worldWidth / 2, CONFIG.worldHeight / 2);
+  return {
+    ctx,
+    time: 0,
+    world,
+    player,
+    creatures: [],
+    bolts: [],
+    particles: [],
+    floats: [],
+    camera: { x: player.x - CONFIG.viewWidth / 2, y: player.y - CONFIG.viewHeight / 2 },
+    input: createInput(),
+    audio: createAudio(),
+    mode: 'title', // title | play | pause | sleep | dead | win
+    showCraft: false,
+    lastObjective: null,
+    feedAcc: 0,
+    shot: null,
+  };
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best run then lasts this visit only.
-  }
+let state = newState();
+bindInput(state.input, canvas);
+
+if (shotName) {
+  applyShot(state, shotName);
+  state.time = 12.5;
+  window.__gameReady = true;
 }
 
-function runShot(name) {
-  const scene = stageShot(name, game);
-  let painted = 0;
-  function paint() {
-    renderer.draw(game, scene.screen);
-    drawHUD(canvas.getContext('2d'), game, scene.screen, readBest());
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
+let last = performance.now();
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = 'title';
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-  let wasNight = false;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const input = state.input;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+  // Global keys, in every mode.
+  if (wasPressed(input, 'm')) {
+    state.audio.muted = !state.audio.muted;
   }
 
-  function startGame() {
-    world.reset();
-    player.reset();
-    wolves.reset();
-    accumulator = 0;
-    screen = 'play';
-    wasNight = false;
-    audio.unlock();
-    announce('Playing. Gather wood and stone before night falls.');
-  }
-
-  function endGame(win) {
-    screen = win ? 'win' : 'over';
-    const days = world.state.day - 1;
-    if (days > best) {
-      best = days;
-      saveBest(best);
+  if (state.mode === 'title') {
+    if (wasPressed(input, 'enter') || input.mouse.clicked) {
+      state.mode = 'play';
+      state.audio.ensure();
+      state.audio.click();
     }
-    announce(win
-      ? `You survived the Long Night! ${days} days, ${world.state.wolvesRepelled} wolves driven off.`
-      : `Game over. You survived ${days} days. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      player.say(muted ? 'Sound off' : 'Sound on');
-    }
-    if (screen === 'title' || screen === 'over' || screen === 'win') {
-      if (actions & ACTION_CONFIRM) startGame();
-      return;
-    }
-    if (actions & ACTION_PAUSE) {
-      if (screen === 'play') {
-        screen = 'paused';
-        announce('Paused.');
-      } else if (screen === 'paused') {
-        screen = 'play';
-        announce('Playing.');
-      }
-      return;
-    }
-    if (screen !== 'play') return;
-    if (actions & ACTION_CRAFT_MENU) player.p.craftMenu = !player.p.craftMenu;
-    if (actions & ACTION_GATHER) {
-      player.tryGather();
-      audio.gather();
-    }
-    if (actions & ACTION_CRAFT_FIRE && player.craft('campfire')) audio.craft();
-    if (actions & ACTION_CRAFT_SPEAR && player.craft('spear')) audio.craft();
-    if (actions & ACTION_CRAFT_MEAL && player.craft('meal')) audio.craft();
-    if (actions & ACTION_EAT_BERRY && player.eat('berry')) audio.eat();
-    if (actions & ACTION_EAT_MEAL && player.eat('meal')) audio.eat();
-    if (actions & ACTION_SWING && player.swing()) {
-      const hits = player.resolveSwing(wolves);
-      if (hits > 0) audio.hit();
-    }
-  }
-
-  function step() {
-    if (screen === 'title') {
-      world.step(STEP);
-      return;
-    }
-    const night = world.isNight();
-    if (night && !wasNight) {
-      audio.dusk();
-      announce('Night falls. The Gloomwolves hunt — stay in the firelight!');
-    }
-    if (!night && wasNight) audio.dawn();
-    wasNight = night;
-    world.step(STEP);
-    player.step(STEP, input.direction());
-    if (wolves.step(STEP, player.p, world.isNight())) {
-      wolves.damagePlayer(player.p);
-      audio.hurt();
-      announce(player.p.hp <= 20 ? 'A wolf bit you! Health is low — eat or get to the fire!' : 'A wolf bit you!');
-    }
-    if (player.p.hp <= 0) endGame(false);
-    else if (world.state.day > DAYS_TO_WIN) endGame(true);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === 'title' || screen === 'play') {
-      while (accumulator >= STEP && (screen === 'title' || screen === 'play')) {
-        step();
-        accumulator -= STEP;
-      }
+  } else if (state.mode === 'play') {
+    if (wasPressed(input, 'p') || wasPressed(input, 'escape')) {
+      state.mode = 'pause';
+    } else if (wasPressed(input, 'tab')) {
+      state.showCraft = !state.showCraft;
+      state.audio.click();
     } else {
-      accumulator = 0;
+      updatePlaying(state, dt);
     }
-    renderer.draw(game, screen);
-    drawHUD(canvas.getContext('2d'), game, screen, best);
+  } else if (state.mode === 'pause') {
+    if (wasPressed(input, 'p') || wasPressed(input, 'escape') || wasPressed(input, 'enter')) {
+      state.mode = 'play';
+    }
+  } else if (state.mode === 'sleep') {
+    // Sleeping fast-forwards the night: the clock runs 20x until dawn.
+    updateWorld(state.world, dt * 20, state);
+    if (state.world.phase === 'dawn' || state.world.phase === 'day') {
+      state.player.sleeping = false;
+      state.mode = 'play';
+      state.world.message = 'Dawn — you slept through the night. The Vale is yours again.';
+      state.world.messageT = 4;
+    }
+  } else if (state.mode === 'dead' || state.mode === 'win') {
+    if (wasPressed(input, 'r')) {
+      state = newState();
+      bindInput(state.input, canvas);
+    }
   }
 
-  // Leaving the tab pauses a running game rather than letting wolves hunt unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === 'play') {
-      screen = 'paused';
-      announce('Paused.');
-    }
-  });
+  // Sleeping is entered from updatePlayer; surface it as a mode here.
+  if (state.mode === 'play' && state.player.sleeping) state.mode = 'sleep';
 
-  announce('Emberfall. Press Enter or click to start.');
+  if (!state.shot) state.time += dt;
+  updateCamera(state, dt);
+  render(state);
+  drawHUD(state);
+  endFrame(input);
+  if (!window.__gameReady) window.__gameReady = true;
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+function updatePlaying(state, dt) {
+  const { world, player } = state;
+  updateWorld(world, dt, state);
+  updatePlayer(state, dt);
+  if (state.mode !== 'play') return; // died while updating
+  updateSpawns(state, dt);
+  updateCreatures(state, dt);
+  updateBolts(state, dt);
+  updateParticles(state, dt);
+  updateFloats(state, dt);
+}
+
+function updateParticles(state, dt) {
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const p = state.particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 160 * dt;
+    p.life -= dt;
+    if (p.life <= 0) state.particles.splice(i, 1);
+  }
+  // Fire embers drift up from every lit campfire.
+  for (const f of state.world.fires) {
+    if (f.fuel > 0 && Math.random() < dt * 6) {
+      state.particles.push({
+        x: f.x + (Math.random() - 0.5) * 16,
+        y: f.y - 8,
+        vx: (Math.random() - 0.5) * 20,
+        vy: -30 - Math.random() * 30,
+        life: 0.9, maxLife: 0.9,
+        color: Math.random() < 0.5 ? '#ffb347' : '#ff7a2a',
+        size: 2 + Math.random() * 2,
+      });
+    }
+  }
+}
+
+function updateFloats(state, dt) {
+  for (let i = state.floats.length - 1; i >= 0; i--) {
+    state.floats[i].t -= dt;
+    if (state.floats[i].t <= 0) state.floats.splice(i, 1);
+  }
+}
+
+requestAnimationFrame(frame);
