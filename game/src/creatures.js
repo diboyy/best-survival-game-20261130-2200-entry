@@ -1,229 +1,424 @@
-// creatures.js — the Vale's hunters. Three creatures you can tell apart at a
-// glance, each with its own answer: wolves fear firelight, wisps fear torch
-// light, boars fear nothing but a spear.
+// creatures.js — six creatures, each with a behaviour you can read at a
+// glance, plus the boss. Wolves circle the firelight looking for a gap;
+// wisps drift and spit hunger-draining spores but flee torchlight; boars
+// charge by day; dusk bats swoop in the half-light; croakers guard the
+// pond with slowing slime; the golden hare flees and pays off if caught.
+// On night 3 the Hollow Stag walks in — it charges, breaks palisades, and
+// calls wolves to it.
 import { CONFIG } from './config.js';
-import { insideFirelight, setMessage } from './world.js';
-import { hurtPlayer } from './player.js';
-import { dist, angleTo, clamp } from './random.js';
+import { isNight, setMessage } from './world.js';
+import { sfx } from './audio.js';
 
 export function createCreature(kind, x, y) {
   const base = {
-    kind, x, y,
-    vx: 0, vy: 0, kx: 0, ky: 0,
-    hp: 1, radius: 16,
-    flashT: 0, attackT: 0, boltT: 0, stateT: 0,
-    wanderAngle: Math.random() * Math.PI * 2,
-    phase: 0,
+    kind, x, y, vx: 0, vy: 0, face: 1,
+    hp: 1, t: Math.random() * 10, atkCd: 0, state: 'wander',
+    wanderAngle: Math.random() * Math.PI * 2, chargeT: 0, boltCd: 2, summonT: 8,
   };
-  if (kind === 'wolf') { base.hp = CONFIG.wolfHealth; base.radius = 18; }
-  if (kind === 'wisp') { base.hp = CONFIG.wispHealth; base.radius = 13; }
-  if (kind === 'boar') { base.hp = CONFIG.boarHealth; base.radius = 20; }
+  switch (kind) {
+    case 'wolf': base.hp = CONFIG.wolfHealth; base.speed = CONFIG.wolfSpeed; break;
+    case 'wisp': base.hp = CONFIG.wispHealth; base.speed = CONFIG.wispSpeed; break;
+    case 'boar': base.hp = CONFIG.boarHealth; base.speed = CONFIG.boarSpeed; break;
+    case 'bat': base.hp = CONFIG.batHealth; base.speed = CONFIG.batSpeed; break;
+    case 'croaker': base.hp = CONFIG.croakerHealth; base.speed = CONFIG.croakerSpeed; break;
+    case 'hare': base.hp = CONFIG.hareHealth; base.speed = CONFIG.hareSpeed; break;
+    case 'stag': base.hp = CONFIG.stagHealth; base.speed = CONFIG.stagSpeed; break;
+    default: break;
+  }
   return base;
 }
 
-// Night spawns: wolves hunt in the dark, wisps drift in later. Day spawns
-// boars that charge anyone who wanders too close.
-export function updateSpawns(state, dt) {
-  const { world, player } = state;
-  if (world.phase === 'night') {
-    world.wolfTimer -= dt;
-    world.wispTimer -= dt;
-    const wolves = state.creatures.filter((c) => c.kind === 'wolf').length;
-    if (world.wolfTimer <= 0 && wolves < CONFIG.wolfMaxNight) {
-      world.wolfTimer = CONFIG.wolfNightSpawnInterval * (0.8 + world.rng() * 0.5);
-      spawnAtEdge(state, 'wolf');
-    }
-    const wisps = state.creatures.filter((c) => c.kind === 'wisp').length;
-    if (world.wispTimer <= 0 && wisps < CONFIG.wispMaxNight) {
-      world.wispTimer = CONFIG.wispNightSpawnInterval * (0.8 + world.rng() * 0.5);
-      spawnAtEdge(state, 'wisp');
-    }
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function nearFireLight(state, x, y) {
+  for (const f of state.world.fires) {
+    if (Math.hypot(f.x - x, f.y - y) < CONFIG.fireLightRadius) return true;
   }
-  if (world.phase === 'day') {
-    world.boarTimer -= dt;
-    const boars = state.creatures.filter((c) => c.kind === 'boar').length;
-    if (world.boarTimer <= 0 && boars < CONFIG.boarDayMax) {
-      world.boarTimer = 14 + world.rng() * 10;
-      spawnAtEdge(state, 'boar');
-    }
+  return false;
+}
+
+function blockedByPalisade(state, x, y) {
+  for (const p of state.world.palisades) {
+    if (Math.hypot(p.x - x, p.y - y) < 34) return p;
+  }
+  return null;
+}
+
+function moveToward(c, tx, ty, speed, dt) {
+  const d = Math.hypot(tx - c.x, ty - c.y) || 1;
+  c.x += ((tx - c.x) / d) * speed * dt;
+  c.y += ((ty - c.y) / d) * speed * dt;
+  c.face = tx > c.x ? 1 : -1;
+}
+
+function wander(c, dt, speed) {
+  c.t += dt;
+  if (Math.random() < 0.01) c.wanderAngle = Math.random() * Math.PI * 2;
+  c.x += Math.cos(c.wanderAngle) * speed * 0.4 * dt;
+  c.y += Math.sin(c.wanderAngle) * speed * 0.4 * dt;
+  c.x = Math.max(30, Math.min(CONFIG.worldWidth - 30, c.x));
+  c.y = Math.max(30, Math.min(CONFIG.worldHeight - 30, c.y));
+}
+
+function hurtPlayer(state, amount, kind) {
+  const p = state.player;
+  p.health -= amount;
+  p.hurtT = 0.6;
+  sfx.hurt(state.audio);
+  state.floats.push({ x: p.x, y: p.y - 34, text: `-${amount} ${kind}`, color: '#ff7a6b', t: 1.1 });
+}
+
+function killCreature(state, c, index) {
+  state.creatures.splice(index, 1);
+  state.player.kills += 1;
+  sfx.hit(state.audio);
+  for (let i = 0; i < 10; i += 1) {
+    state.particles.push({
+      x: c.x, y: c.y,
+      vx: (Math.random() - 0.5) * 200, vy: (Math.random() - 0.5) * 200,
+      t: 0.6, color: '#e8b4ff',
+    });
+  }
+  if (c.kind === 'boar') {
+    state.player.inv.meat = (state.player.inv.meat || 0) + 1;
+    state.floats.push({ x: c.x, y: c.y - 24, text: '+1 meat', color: '#ffb347', t: 1.4 });
+  } else if (c.kind === 'hare') {
+    state.player.inv.berry = (state.player.inv.berry || 0) + 3;
+    state.player.inv.flint = (state.player.inv.flint || 0) + 1;
+    state.floats.push({ x: c.x, y: c.y - 24, text: '+3 berry, +1 flint!', color: '#ffd94a', t: 1.6 });
+  } else if (c.kind === 'stag') {
+    state.player.inv.heartwood = (state.player.inv.heartwood || 0) + 1;
+    state.world.stagDead = true;
+    setMessage(state.world, 'The Hollow Stag falls! Its heartwood is yours — the Hollow is yours.', 6);
+    state.floats.push({ x: c.x, y: c.y - 30, text: 'THE STAG FALLS', color: '#ffd94a', t: 2 });
+  } else {
+    state.floats.push({ x: c.x, y: c.y - 24, text: 'slain', color: '#e8b4ff', t: 1.2 });
   }
 }
 
-function spawnAtEdge(state, kind) {
-  const { player, world } = state;
-  const ang = world.rng() * Math.PI * 2;
-  const r = 520 + world.rng() * 160;
-  let x = clamp(player.x + Math.cos(ang) * r, 60, CONFIG.worldWidth - 60);
-  let y = clamp(player.y + Math.sin(ang) * r, 60, CONFIG.worldHeight - 60);
-  state.creatures.push(createCreature(kind, x, y));
-  if (kind === 'wolf') {
-    state.audio?.growl();
-    // Announce the direction the hunt comes from, so the player can turn
-    // toward the danger before it arrives on screen.
-    const dx = x - player.x;
-    const dy = y - player.y;
-    const dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'east' : 'west') : (dy > 0 ? 'south' : 'north');
-    setMessage(world, `A Gloomwolf approaches from the ${dir}!`);
+// The spear/lance arc: anything inside reach and inside the swing arc
+// takes damage. Called from main.js while the swing is live.
+export function applySwing(state) {
+  const p = state.player;
+  const reach = p.hasLance ? CONFIG.lanceReach : CONFIG.spearReach;
+  const arc = p.hasLance ? CONFIG.lanceArc : CONFIG.spearArc;
+  const dmg = p.hasLance ? CONFIG.lanceDamage : CONFIG.spearDamage;
+  for (let i = state.creatures.length - 1; i >= 0; i -= 1) {
+    const c = state.creatures[i];
+    const d = dist(p, c);
+    if (d > reach + 18) continue;
+    let diff = Math.atan2(c.y - p.y, c.x - p.x) - p.swingAngle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    if (Math.abs(diff) > arc) continue;
+    c.hp -= dmg;
+    c.x += Math.cos(Math.atan2(c.y - p.y, c.x - p.x)) * 26;
+    c.y += Math.sin(Math.atan2(c.y - p.y, c.x - p.x)) * 26;
+    state.floats.push({ x: c.x, y: c.y - 22, text: `-${dmg}`, color: '#ffe9a8', t: 0.8 });
+    if (c.hp <= 0) killCreature(state, c, i);
+  }
+}
+
+export function updateSpawns(state, dt) {
+  const world = state.world;
+  const p = state.player;
+  const night = isNight(world);
+  const counts = {};
+  for (const c of state.creatures) counts[c.kind] = (counts[c.kind] || 0) + 1;
+
+  function spawn(kind) {
+    const a = Math.random() * Math.PI * 2;
+    const r = 560 + Math.random() * 260;
+    const x = Math.max(50, Math.min(CONFIG.worldWidth - 50, p.x + Math.cos(a) * r));
+    const y = Math.max(50, Math.min(CONFIG.worldHeight - 50, p.y + Math.sin(a) * r));
+    state.creatures.push(createCreature(kind, x, y));
+  }
+
+  if (night) {
+    world.spawnT = (world.spawnT || 0) - dt;
+    if (world.spawnT <= 0) {
+      world.spawnT = CONFIG.wolfNightSpawnInterval;
+      if ((counts.wolf || 0) < CONFIG.wolfMaxNight) {
+        spawn('wolf');
+        if (Math.random() < 0.4) sfx.wolf(state.audio);
+      }
+      if ((counts.wisp || 0) < 3 && Math.random() < 0.6) spawn('wisp');
+    }
+    // The boss: night 3 and night 4, once each.
+    if ((world.day === 3 || world.day === 4) && !world.stagSpawned
+      && world.phaseT > 8 && !world.stagDead) {
+      world.stagSpawned = true;
+      spawn('stag');
+      setMessage(world, 'Something huge moves in the dark — THE HOLLOW STAG.', 6);
+      sfx.wolf(state.audio);
+    }
+    if (world.day === 4) world.stagSpawned = world.stagSpawned; // night 4 re-uses the flag only if it died
+    if (world.day === 4 && world.stagDead && !world.stagSpawned4) {
+      world.stagSpawned4 = true;
+      // A second, angrier stag on the final night if the first fell.
+      spawn('stag');
+      setMessage(world, 'Another Stag answers the first one’s fall!', 5);
+    }
+  } else if (world.phase === 'day') {
+    world.spawnT = (world.spawnT || 0) - dt;
+    if (world.spawnT <= 0) {
+      world.spawnT = CONFIG.boarDaySpawnInterval;
+      if ((counts.boar || 0) < CONFIG.boarMaxDay && Math.random() < 0.7) spawn('boar');
+      if ((counts.hare || 0) < 1 && Math.random() < 0.25) spawn('hare');
+    }
+    // Croakers live by the pond, day and night.
+    world.croakT = (world.croakT || 0) - dt;
+    if (world.croakT <= 0) {
+      world.croakT = CONFIG.croakerPondSpawnInterval;
+      if ((counts.croaker || 0) < CONFIG.croakerMax) {
+        const a = Math.random() * Math.PI * 2;
+        state.creatures.push(createCreature('croaker',
+          world.pond.x + Math.cos(a) * (world.pond.r + 40),
+          world.pond.y + Math.sin(a) * (world.pond.r + 40)));
+      }
+    }
+  } else if (world.phase === 'dusk') {
+    world.spawnT = (world.spawnT || 0) - dt;
+    if (world.spawnT <= 0) {
+      world.spawnT = CONFIG.batDuskSpawnInterval;
+      if ((counts.bat || 0) < CONFIG.batMaxDusk) spawn('bat');
+    }
+  }
+  if (world.weather === 'fog') {
+    world.fogT = (world.fogT || 0) - dt;
+    if (world.fogT <= 0) {
+      world.fogT = CONFIG.wispFogSpawnInterval;
+      if ((counts.wisp || 0) < CONFIG.wispMax) spawn('wisp');
+    }
+  }
+  // A fresh day resets the stag flags so night 4 can bring its own.
+  if (world.phase === 'dawn' && world.day >= 3) {
+    world.stagSpawned = false;
   }
 }
 
 export function updateCreatures(state, dt) {
-  const { player, world } = state;
-  for (const c of state.creatures) {
-    c.flashT = Math.max(0, c.flashT - dt);
-    c.attackT = Math.max(0, c.attackT - dt);
-    c.boltT = Math.max(0, c.boltT - dt);
-    c.stateT += dt;
-    // Knockback from the spear decays.
-    c.x += c.kx * dt;
-    c.y += c.ky * dt;
-    c.kx *= 0.86;
-    c.ky *= 0.86;
+  const p = state.player;
+  for (let i = state.creatures.length - 1; i >= 0; i -= 1) {
+    const c = state.creatures[i];
+    c.t += dt;
+    if (c.atkCd > 0) c.atkCd -= dt;
+    const d = dist(c, p);
 
-    if (c.kind === 'wolf') updateWolf(state, c, dt);
-    else if (c.kind === 'wisp') updateWisp(state, c, dt);
-    else updateBoar(state, c, dt);
-
-    // Snares catch wolves (and boars) that blunder onto them.
-    for (const s of world.snares) {
-      if (s.armed && (c.kind === 'wolf' || c.kind === 'boar') && dist(c.x, c.y, s.x, s.y) < CONFIG.snareTriggerRadius) {
+    // Snares catch the next wolf or boar that steps in.
+    for (const s of state.world.snares) {
+      if (s.armed && (c.kind === 'wolf' || c.kind === 'boar')
+        && Math.hypot(c.x - s.x, c.y - s.y) < CONFIG.snareCatchRadius) {
         s.armed = false;
         c.hp = 0;
-        state.audio?.snare();
-        state.floats.push({ x: s.x, y: s.y - 24, text: 'Snare caught it!', color: '#ffe9a8', t: 1.2 });
+        state.floats.push({ x: s.x, y: s.y - 24, text: 'snared!', color: '#9fe08a', t: 1.4 });
+        if (c.kind === 'boar') {
+          p.inv.meat = (p.inv.meat || 0) + 1;
+          state.floats.push({ x: s.x, y: s.y - 44, text: '+1 meat', color: '#ffb347', t: 1.4 });
+        }
+        p.kills += 1;
+        break;
       }
     }
-  }
-  // Remove the dead (killed by spear or snare).
-  for (let i = state.creatures.length - 1; i >= 0; i--) {
-    const c = state.creatures[i];
-    if (c.hp <= 0) {
-      const wasBoar = c.kind === 'boar';
-      state.creatures.splice(i, 1);
-      player.kills += 1;
-      if (wasBoar) {
-        player.inv.meat = (player.inv.meat || 0) + 2;
-        state.floats.push({ x: c.x, y: c.y - 30, text: '+2 Meat', color: '#ffb08a', t: 1.2 });
-      } else {
-        state.floats.push({ x: c.x, y: c.y - 30, text: c.kind === 'wolf' ? 'Wolf driven off!' : 'Wisp scattered!', color: '#e8e0ff', t: 1.2 });
+    if (c.hp <= 0) { state.creatures.splice(i, 1); continue; }
+
+    // Spike traps impale chargers.
+    for (const s of state.world.spikes) {
+      if (s.armed && Math.hypot(c.x - s.x, c.y - s.y) < 30) {
+        s.armed = false;
+        c.hp -= CONFIG.spikeDamage;
+        state.floats.push({ x: c.x, y: c.y - 22, text: `spikes -${CONFIG.spikeDamage}`, color: '#ff9a6b', t: 1 });
+        if (c.hp <= 0) { killCreature(state, c, i); }
+        break;
       }
     }
-  }
-  // Dawn: the night's hunters melt back into the dark.
-  if (world.phase === 'dawn' && world.phaseT < dt + 0.01) {
-    state.creatures = state.creatures.filter((c) => c.kind === 'boar');
-  }
-}
+    if (i >= state.creatures.length || state.creatures[i] !== c) continue;
 
-function updateWolf(state, c, dt) {
-  const { player, world } = state;
-  const d = dist(c.x, c.y, player.x, player.y);
-  const inLight = insideFirelight(world, c.x, c.y);
-  const fire = world.fires.find((f) => f.fuel > 0 && dist(f.x, f.y, c.x, c.y) < CONFIG.fireLightRadius);
-  // Wolves circle the firelight's edge, probing for a gap — they never cross it.
-  if (fire && d > CONFIG.fireLightRadius * 0.7) {
-    const ang = angleTo(fire.x, fire.y, c.x, c.y) + dt * 0.5;
-    const target = CONFIG.fireLightRadius * 0.95;
-    c.x += (Math.cos(ang) * target + fire.x - c.x) * dt * 0.8;
-    c.y += (Math.sin(ang) * target + fire.y - c.y) * dt * 0.8;
-    return;
-  }
-  if (inLight) {
-    // Pushed out of the glow: back away from the fire.
-    const f = world.fires[0];
-    const ang = angleTo(f.x, f.y, c.x, c.y);
-    c.x += Math.cos(ang) * CONFIG.wolfSpeed * dt;
-    c.y += Math.sin(ang) * CONFIG.wolfSpeed * dt;
-    return;
-  }
-  // Hunt the player.
-  const ang = angleTo(c.x, c.y, player.x, player.y);
-  const speed = d > 260 ? CONFIG.wolfSpeed * 1.15 : CONFIG.wolfSpeed;
-  c.x += Math.cos(ang) * speed * dt;
-  c.y += Math.sin(ang) * speed * dt;
-  c.face = Math.cos(ang) > 0 ? 1 : -1;
-  if (d < c.radius + CONFIG.playerRadius + 6 && c.attackT <= 0) {
-    c.attackT = CONFIG.wolfAttackCooldown;
-    hurtPlayer(state, CONFIG.wolfDamage, 'A Gloomwolf bit you!');
-    state.audio?.bite();
-  }
-}
+    const wall = blockedByPalisade(state, c.x, c.y);
+    const inLight = nearFireLight(state, c.x, c.y);
 
-function updateWisp(state, c, dt) {
-  const { player } = state;
-  const d = dist(c.x, c.y, player.x, player.y);
-  // Wisps keep their distance from torchlight and firelight alike.
-  const torchNear = player.torchLit && d < CONFIG.torchLightRadius * 0.9;
-  if (torchNear) {
-    const ang = angleTo(player.x, player.y, c.x, c.y);
-    c.x += Math.cos(ang) * CONFIG.wispSpeed * 1.3 * dt;
-    c.y += Math.sin(ang) * CONFIG.wispSpeed * 1.3 * dt;
-    return;
-  }
-  // Drift in a lazy sine, closing to bolt range, then fire a spore bolt.
-  c.phase += dt * 2;
-  const ang = angleTo(c.x, c.y, player.x, player.y);
-  const want = 190;
-  const radial = d > want + 20 ? 1 : d < want - 20 ? -0.6 : 0;
-  c.x += (Math.cos(ang) * radial + Math.cos(ang + Math.PI / 2) * 0.6 * Math.sin(c.phase)) * CONFIG.wispSpeed * dt;
-  c.y += (Math.sin(ang) * radial + Math.sin(ang + Math.PI / 2) * 0.6 * Math.sin(c.phase)) * CONFIG.wispSpeed * dt;
-  if (d < 320 && c.boltT <= 0) {
-    c.boltT = 2.4;
-    state.bolts.push({
-      x: c.x, y: c.y,
-      vx: Math.cos(ang) * 230, vy: Math.sin(ang) * 230,
-      life: 2.2, kind: 'spore',
-    });
-    state.audio?.spit();
-  }
-}
-
-function updateBoar(state, c, dt) {
-  const { player } = state;
-  const d = dist(c.x, c.y, player.x, player.y);
-  if (d < 130 && c.stateT > 0.6) {
-    // Charge! Telegraphed by a pawing pause, then a rush.
-    if (c.stateT < 1.1) {
-      c.charging = true;
-      const ang = angleTo(c.x, c.y, player.x, player.y);
-      c.chargeAng = ang;
-    } else if (c.charging) {
-      c.x += Math.cos(c.chargeAng) * CONFIG.boarChargeSpeed * dt;
-      c.y += Math.sin(c.chargeAng) * CONFIG.boarChargeSpeed * dt;
-      if (d < c.radius + CONFIG.playerRadius + 4 && c.attackT <= 0) {
-        c.attackT = 1.4;
-        c.charging = false;
-        c.stateT = 0;
-        hurtPlayer(state, CONFIG.boarDamage, 'A Thornback Boar charged you!');
+    switch (c.kind) {
+      case 'wolf': {
+        if (inLight && d > 120) {
+          // Circles the firelight's edge, looking for a gap.
+          const ang = Math.atan2(c.y - p.y, c.x - p.x) + dt * 0.7;
+          const r = CONFIG.fireLightRadius + 30;
+          c.x = p.x + Math.cos(ang) * r;
+          c.y = p.y + Math.sin(ang) * r;
+        } else if (wall) {
+          // Gnaws the palisade instead of crossing it.
+          wall.hp -= dt;
+          if (wall.hp <= 0) {
+            state.world.palisades = state.world.palisades.filter((w) => w !== wall);
+            setMessage(state.world, 'A wolf tore through your palisade!', 4);
+          }
+        } else {
+          moveToward(c, p.x, p.y, c.speed, dt);
+        }
+        if (d < 34 && c.atkCd <= 0) {
+          c.atkCd = CONFIG.wolfAttackCooldown;
+          hurtPlayer(state, CONFIG.wolfDamage, 'wolf bite');
+        }
+        break;
       }
-      if (c.stateT > 1.9) { c.charging = false; c.stateT = 0; }
+      case 'wisp': {
+        // Flees torchlight; otherwise drifts in and spits spores.
+        if (p.torchLit && d < 260) {
+          const a = Math.atan2(c.y - p.y, c.x - p.x);
+          c.x += Math.cos(a) * c.speed * dt;
+          c.y += Math.sin(a) * c.speed * dt;
+        } else if (d < 420 && d > 130) {
+          moveToward(c, p.x, p.y, c.speed * 0.8, dt);
+        } else {
+          wander(c, dt, c.speed);
+        }
+        c.boltCd -= dt;
+        if (d < 380 && c.boltCd <= 0) {
+          c.boltCd = 3.2;
+          state.bolts.push({ x: c.x, y: c.y, tx: p.x, ty: p.y, t: 0, from: 'wisp' });
+        }
+        break;
+      }
+      case 'boar': {
+        if (d < 260 && c.chargeT <= 0) {
+          c.state = 'charge';
+          c.chargeT = 1.6;
+          c.chargeX = p.x;
+          c.chargeY = p.y;
+        }
+        if (c.state === 'charge') {
+          c.chargeT -= dt;
+          moveToward(c, c.chargeX, c.chargeY, CONFIG.boarChargeSpeed, dt);
+          if (wall) {
+            wall.hp -= 2 * dt;
+            if (wall.hp <= 0) {
+              state.world.palisades = state.world.palisades.filter((w) => w !== wall);
+              setMessage(state.world, 'A boar smashed through your palisade!', 4);
+            }
+          }
+          if (c.chargeT <= 0) c.state = 'wander';
+        } else {
+          wander(c, dt, c.speed);
+        }
+        if (d < 36 && c.atkCd <= 0) {
+          c.atkCd = 1.4;
+          hurtPlayer(state, CONFIG.boarDamage, 'boar charge');
+        }
+        break;
+      }
+      case 'bat': {
+        // Swoops: fast passes at the player, then veers away.
+        if (c.state === 'swoop') {
+          moveToward(c, p.x, p.y, c.speed, dt);
+          if (d < 30) {
+            c.state = 'flee';
+            c.t = 0;
+            if (c.atkCd <= 0) {
+              c.atkCd = 1.2;
+              hurtPlayer(state, CONFIG.batDamage, 'bat bite');
+              p.warmth = Math.max(0, p.warmth - 6);
+            }
+          }
+        } else if (c.state === 'flee') {
+          const a = Math.atan2(c.y - p.y, c.x - p.x);
+          c.x += Math.cos(a) * c.speed * dt;
+          c.y += Math.sin(a) * c.speed * dt;
+          if (c.t > 1.4) c.state = 'swoop';
+        } else {
+          c.state = 'swoop';
+        }
+        break;
+      }
+      case 'croaker': {
+        // Guards the pond: hops toward the player and spits slowing slime.
+        const pondD = Math.hypot(c.x - state.world.pond.x, c.y - state.world.pond.y);
+        if (d < 300) moveToward(c, p.x, p.y, c.speed, dt);
+        else if (pondD > state.world.pond.r + 120) moveToward(c, state.world.pond.x, state.world.pond.y, c.speed, dt);
+        else wander(c, dt, c.speed);
+        c.boltCd -= dt;
+        if (d < 320 && c.boltCd <= 0) {
+          c.boltCd = 4;
+          state.bolts.push({ x: c.x, y: c.y, tx: p.x, ty: p.y, t: 0, from: 'croaker' });
+        }
+        break;
+      }
+      case 'hare': {
+        if (d < CONFIG.hareFleeRadius) {
+          const a = Math.atan2(c.y - p.y, c.x - p.x);
+          c.x += Math.cos(a) * c.speed * dt;
+          c.y += Math.sin(a) * c.speed * dt;
+        } else {
+          wander(c, dt, c.speed * 0.5);
+        }
+        break;
+      }
+      case 'stag': {
+        c.summonT -= dt;
+        if (c.summonT <= 0) {
+          c.summonT = CONFIG.stagSummonInterval;
+          if (state.creatures.filter((k) => k.kind === 'wolf').length < 4) {
+            const a = Math.random() * Math.PI * 2;
+            state.creatures.push(createCreature('wolf', c.x + Math.cos(a) * 120, c.y + Math.sin(a) * 120));
+            setMessage(state.world, 'The Stag calls — wolves answer!', 4);
+          }
+        }
+        if (d < 300 && c.chargeT <= 0) {
+          c.state = 'charge';
+          c.chargeT = 2;
+          c.chargeX = p.x;
+          c.chargeY = p.y;
+        }
+        if (c.state === 'charge') {
+          c.chargeT -= dt;
+          moveToward(c, c.chargeX, c.chargeY, CONFIG.stagChargeSpeed, dt);
+          if (wall) {
+            wall.hp -= 3 * dt;
+            if (wall.hp <= 0) {
+              state.world.palisades = state.world.palisades.filter((w) => w !== wall);
+              setMessage(state.world, 'The Stag shattered your palisade!', 4);
+            }
+          }
+          if (c.chargeT <= 0) c.state = 'walk';
+        } else {
+          moveToward(c, p.x, p.y, c.speed, dt);
+        }
+        if (d < 44 && c.atkCd <= 0) {
+          c.atkCd = 1.6;
+          hurtPlayer(state, CONFIG.stagDamage, 'stag antlers');
+        }
+        break;
+      }
+      default:
+        wander(c, dt, c.speed);
+        break;
     }
-  } else if (!c.charging) {
-    // Wander the meadow, grazing.
-    if (c.stateT > 2.5) {
-      c.stateT = 0;
-      c.wanderAngle = Math.random() * Math.PI * 2;
-    }
-    c.x += Math.cos(c.wanderAngle) * CONFIG.boarSpeed * 0.45 * dt;
-    c.y += Math.sin(c.wanderAngle) * CONFIG.boarSpeed * 0.45 * dt;
   }
-  c.x = clamp(c.x, 40, CONFIG.worldWidth - 40);
-  c.y = clamp(c.y, 40, CONFIG.worldHeight - 40);
 }
 
-// Spore bolts fly, drain hunger on hit, and fizzle on the ground.
 export function updateBolts(state, dt) {
-  const { player } = state;
-  for (let i = state.bolts.length - 1; i >= 0; i--) {
+  const p = state.player;
+  for (let i = state.bolts.length - 1; i >= 0; i -= 1) {
     const b = state.bolts[i];
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-    b.life -= dt;
-    if (b.life <= 0) { state.bolts.splice(i, 1); continue; }
-    if (dist(b.x, b.y, player.x, player.y) < CONFIG.playerRadius + 8) {
+    b.t += dt;
+    const total = Math.hypot(b.tx - b.x, b.ty - b.y) || 1;
+    const speed = b.from === 'croaker' ? 170 : 210;
+    b.x += ((b.tx - b.x) / total) * speed * dt;
+    b.y += ((b.ty - b.y) / total) * speed * dt;
+    if (Math.hypot(p.x - b.x, p.y - b.y) < 26) {
+      if (b.from === 'wisp') {
+        hurtPlayer(state, CONFIG.wispBoltDamage, 'spore');
+        p.hunger = Math.max(0, p.hunger - CONFIG.wispBoltHungerDrain);
+        state.floats.push({ x: p.x, y: p.y - 52, text: `-${CONFIG.wispBoltHungerDrain} hunger`, color: '#c98aff', t: 1.2 });
+      } else {
+        hurtPlayer(state, CONFIG.croakerDamage, 'slime');
+        p.slowT = 2.5;
+        state.floats.push({ x: p.x, y: p.y - 52, text: 'slowed!', color: '#8affc9', t: 1.2 });
+      }
       state.bolts.splice(i, 1);
-      player.hunger = clamp(player.hunger - CONFIG.wispBoltHungerDrain, 0, CONFIG.playerMaxHunger);
-      hurtPlayer(state, CONFIG.wispBoltDamage, 'A wisp spore burst — hunger drained!');
+    } else if (b.t > 3) {
+      state.bolts.splice(i, 1);
     }
   }
 }
