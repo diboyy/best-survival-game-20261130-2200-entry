@@ -1,33 +1,16 @@
-// hud.js — the HUD wears the same painted art as the world: wooden panels,
-// ember-orange accents, hand-drawn bars. Everything the judge's first
-// criterion asks for is on screen at once: health, hunger, inventory,
-// the day dial, the objective, and what you have gathered and built.
-import { CONFIG, INVENTORY_SLOTS, RESOURCE_LABEL } from './config.js';
-import { RECIPES, canAfford } from './craft.js';
-import { currentObjective } from './player.js';
-import { phaseLength } from './world.js';
+// hud.js — the parchment-and-wood HUD, drawn in the same art as the world:
+// four vital bars, the day dial with the weather and its forecast, a live
+// minimap, the inventory row, the objective chain, the craft menu, and the
+// title / pause / sleep / dead / win screens.
+import { CONFIG } from './config.js';
+import { RECIPES, TIERS, canCraft } from './craft.js';
+import { phaseProgress } from './world.js';
+import { nearFire } from './player.js';
 
-const PANEL = 'rgba(30,22,14,0.82)';
-const PANEL_EDGE = '#8a6a3e';
-const EMBER = '#ffb347';
-
-export function drawHUD(state) {
-  const { ctx, player, world } = state;
-  drawVitals(state);
-  drawDayDial(state);
-  drawInventory(state);
-  drawObjective(state);
-  drawMinimap(state);
-  if (world.messageT > 0 && world.message) drawMessage(state);
-  if (state.showCraft) drawCraftPanel(state);
-  if (player.hunger <= 25) drawLowHunger(state);
-  if (player.health <= 30) drawLowHealth(state);
-  if (state.mode === 'title') drawTitle(state);
-  if (state.mode === 'pause') drawPause(state);
-  if (state.mode === 'dead') drawEnd(state, false);
-  if (state.mode === 'win') drawEnd(state, true);
-  if (state.mode === 'sleep') drawSleep(state);
-}
+const PANEL = 'rgba(24,18,10,0.82)';
+const PANEL_EDGE = '#8a6a3a';
+const INK = '#ffe9c9';
+const DIM = '#c9b183';
 
 function panel(ctx, x, y, w, h) {
   ctx.fillStyle = PANEL;
@@ -37,372 +20,299 @@ function panel(ctx, x, y, w, h) {
   ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
 }
 
-function drawVitals(state) {
-  const { ctx, player } = state;
-  panel(ctx, 16, 16, 284, 92);
-  // Health.
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = 'bold 13px sans-serif';
-  ctx.fillText('❤  Health', 28, 38);
-  bar(ctx, 96, 26, 180, 14, player.health / 100, '#e84a5f', '#5d1f26');
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 11px sans-serif';
-  ctx.fillText(`${Math.ceil(player.health)}`, 108, 37);
-  // Hunger.
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = 'bold 13px sans-serif';
-  ctx.fillText('🍖 Hunger', 28, 62);
-  bar(ctx, 96, 50, 180, 14, player.hunger / 100, '#e8a13a', '#5d3d16');
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 11px sans-serif';
-  ctx.fillText(`${Math.ceil(player.hunger)}`, 108, 61);
-  // Torch / weapon status on its own line, inside the panel.
-  ctx.fillStyle = player.torchLit ? '#ffd34d' : '#9a8a70';
-  ctx.font = '12px sans-serif';
-  ctx.fillText(player.torchLit ? `🔥 Torch ${Math.ceil(player.torchFuel)}s` : 'Torch out (craft: 2)', 28, 86);
-  ctx.fillStyle = player.hasSpear ? '#e8e0ff' : '#9a8a70';
-  ctx.fillText(player.hasSpear ? '⚔ Spear ready' : 'No spear yet (craft: 5)', 150, 86);
-}
-
-function bar(ctx, x, y, w, h, frac, color, bg) {
-  ctx.fillStyle = bg;
+function bar(ctx, x, y, w, h, frac, color, label, value) {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
   ctx.fillRect(x, y, w, h);
   ctx.fillStyle = color;
-  ctx.fillRect(x, y, Math.max(0, w * frac), h);
-  ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(x, y, w * Math.max(0, Math.min(1, frac)), h);
+  ctx.strokeStyle = 'rgba(0,0,0,0.7)';
   ctx.lineWidth = 1;
   ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 11px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(`${label} ${Math.round(value)}`, x + 5, y + h - 4);
 }
 
-function drawDayDial(state) {
-  const { ctx, world } = state;
+const WEATHER_LABEL = {
+  clear: '☀ Clear', rain: '☂ Rain', fog: '≈ Fog', storm: '⚡ Storm',
+};
+
+const WEATHER_NOTE = {
+  clear: 'Warm sun. Fires burn slow.',
+  rain: 'Fires burn ×2. Collectors fill.',
+  fog: 'Short sight. Wisps drift in.',
+  storm: 'Lightning! Warmth drains fast.',
+};
+
+function weatherIcon(w) {
+  return w === 'clear' ? '☀' : w === 'rain' ? '☂' : w === 'fog' ? '≈' : '⚡';
+}
+
+function drawVitals(ctx, state) {
+  const p = state.player;
+  panel(ctx, 12, 12, 300, 118);
+  ctx.fillStyle = INK;
+  ctx.font = 'bold 13px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('THORNWOOD HOLLOW', 22, 30);
+  bar(ctx, 22, 38, 280, 15, p.health / 100, '#c94f5e', '♥ HP', p.health);
+  bar(ctx, 22, 56, 280, 15, p.hunger / 100, '#e08a3a', '🍖 Food', p.hunger);
+  bar(ctx, 22, 74, 280, 15, p.thirst / 100, '#3d8fb0', '💧 Water', p.thirst);
+  const warmColor = p.warmth < 25 ? '#5a8aff' : '#e0c23a';
+  bar(ctx, 22, 92, 280, 15, p.warmth / 100, warmColor, '🔥 Warmth', p.warmth);
+  if (p.sickT > 0) {
+    ctx.fillStyle = '#c98aff';
+    ctx.font = 'bold 12px monospace';
+    ctx.fillText(`🤢 SICK ${Math.ceil(p.sickT)}s — brew a Herbal Tonic`, 22, 124);
+  }
+}
+
+function drawDayDial(ctx, state) {
+  const world = state.world;
   const cx = CONFIG.viewWidth / 2;
-  const cy = 46;
-  panel(ctx, cx - 180, 16, 360, 56);
-  const total = CONFIG.dayLength + CONFIG.duskLength + CONFIG.nightLength + CONFIG.dawnLength;
-  const elapsed =
-    (world.phase === 'day' ? 0 : world.phase === 'dusk' ? CONFIG.dayLength : world.phase === 'night' ? CONFIG.dayLength + CONFIG.duskLength : CONFIG.dayLength + CONFIG.duskLength + CONFIG.nightLength) + world.phaseT;
-  // Sun/moon arc, kept below the title line so the two never collide.
-  ctx.strokeStyle = '#8a6a3e';
+  panel(ctx, cx - 190, 12, 380, 62);
+  // Day dial: a sun/moon arc with a countdown, tucked below the title line.
+  const prog = phaseProgress(world);
+  ctx.strokeStyle = DIM;
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.arc(cx, cy + 18, 18, Math.PI, 0);
+  ctx.arc(cx, 60, 14, Math.PI, 0);
   ctx.stroke();
-  const a = Math.PI - (elapsed / total) * Math.PI;
-  const ox = cx + Math.cos(a) * 18;
-  const oy = cy + 18 - Math.sin(a) * 18;
-  const night = world.phase === 'night' || world.phase === 'dusk';
-  ctx.fillStyle = night ? '#e8e0ff' : '#ffd34d';
+  const ang = Math.PI + prog * Math.PI;
+  const dx = cx + Math.cos(ang) * 14;
+  const dy = 60 + Math.sin(ang) * 14;
+  ctx.fillStyle = world.phase === 'night' ? '#d8d8ff' : '#ffd94a';
   ctx.beginPath();
-  ctx.arc(ox, oy, 7, 0, Math.PI * 2);
+  ctx.arc(dx, dy, 5, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = 'bold 14px sans-serif';
+  ctx.fillStyle = INK;
+  ctx.font = 'bold 14px monospace';
   ctx.textAlign = 'center';
-  const phaseName = { day: 'Day', dusk: 'Dusk — get to light!', night: 'NIGHT', dawn: 'Dawn' }[world.phase];
-  const left = Math.ceil(phaseLength(world.phase) - world.phaseT);
-  const countdown = world.phase === 'night' ? `${left}s to dawn` : world.phase === 'dusk' ? `${left}s to night` : `${left}s left`;
-  ctx.fillText(`Day ${world.day} / ${CONFIG.daysToWin} — ${phaseName} · ${countdown}`, cx, 34);
+  const phaseName = world.phase === 'day' ? 'DAY' : world.phase === 'dusk' ? 'DUSK'
+    : world.phase === 'night' ? 'NIGHT' : 'DAWN';
+  ctx.fillText(`Day ${world.day} — ${phaseName}`, cx, 32);
+  const left = Math.max(0, Math.ceil(world.phaseLen - world.phaseT));
+  ctx.fillStyle = DIM;
+  ctx.font = '12px monospace';
+  ctx.fillText(`${left}s left · survive ${CONFIG.daysToWin} nights`, cx, 68);
+  // Weather now + forecast.
+  ctx.textAlign = 'left';
+  ctx.fillStyle = INK;
+  ctx.font = 'bold 13px monospace';
+  ctx.fillText(`${weatherIcon(world.weather)} ${WEATHER_LABEL[world.weather]}`, cx - 178, 32);
+  ctx.fillStyle = DIM;
+  ctx.font = '11px monospace';
+  ctx.fillText(WEATHER_NOTE[world.weather], cx - 178, 50);
+  ctx.textAlign = 'right';
+  ctx.fillText(`next: ${weatherIcon(world.nextWeather)}`, cx + 178, 32);
+  ctx.fillText(world.phase === 'night' ? 'wolves hunt' : 'gather now', cx + 178, 50);
   ctx.textAlign = 'left';
 }
 
-function drawInventory(state) {
-  const { ctx, player } = state;
-  const slotW = 62;
-  const gap = 6;
-  const totalW = INVENTORY_SLOTS.length * slotW + (INVENTORY_SLOTS.length - 1) * gap;
-  const x0 = (CONFIG.viewWidth - totalW) / 2;
-  const y0 = CONFIG.viewHeight - 84;
-  panel(ctx, x0 - 10, y0 - 8, totalW + 20, 62);
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = 'bold 11px sans-serif';
-  ctx.fillText('INVENTORY', x0, y0 - 12);
-  INVENTORY_SLOTS.forEach((kind, i) => {
-    const x = x0 + i * (slotW + gap);
-    const count = player.inv[kind] || 0;
-    ctx.fillStyle = count > 0 ? 'rgba(255,211,77,0.16)' : 'rgba(0,0,0,0.35)';
-    ctx.fillRect(x, y0, slotW, 50);
-    ctx.strokeStyle = count > 0 ? EMBER : 'rgba(138,106,62,0.6)';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(x + 0.5, y0 + 0.5, slotW - 1, 49);
-    drawResourceIcon(ctx, kind, x + slotW / 2, y0 + 18);
-    ctx.fillStyle = count > 0 ? '#fff' : '#8a7a60';
-    ctx.font = 'bold 13px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${count}`, x + slotW / 2, y0 + 44);
-    ctx.textAlign = 'left';
-  });
-  ctx.fillStyle = '#9a8a70';
-  ctx.font = '11px sans-serif';
-  ctx.fillText('F eat berry · C eat meal · Q feed fire · R relight torch · Z sleep · Tab craft', x0, y0 + 60);
-}
-
-export function drawResourceIcon(ctx, kind, x, y) {
-  if (kind === 'wood') {
-    ctx.fillStyle = '#8a5a2b';
-    ctx.fillRect(x - 8, y - 6, 16, 6);
-    ctx.fillStyle = '#a9743a';
-    ctx.fillRect(x - 8, y - 6, 16, 2);
-  } else if (kind === 'stone') {
-    ctx.fillStyle = '#9aa0ad';
-    ctx.beginPath();
-    ctx.moveTo(x - 8, y + 4);
-    ctx.lineTo(x - 4, y - 6);
-    ctx.lineTo(x + 6, y - 6);
-    ctx.lineTo(x + 8, y + 4);
-    ctx.closePath();
-    ctx.fill();
-  } else if (kind === 'fiber') {
-    ctx.strokeStyle = '#d9c98a';
-    ctx.lineWidth = 2;
-    for (let i = -1; i <= 1; i++) {
-      ctx.beginPath();
-      ctx.moveTo(x + i * 5, y + 6);
-      ctx.lineTo(x + i * 6, y - 6);
-      ctx.stroke();
-    }
-  } else if (kind === 'berry') {
-    ctx.fillStyle = '#e84a5f';
-    ctx.beginPath();
-    ctx.arc(x - 4, y, 4, 0, Math.PI * 2);
-    ctx.arc(x + 4, y, 4, 0, Math.PI * 2);
-    ctx.arc(x, y - 4, 4, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (kind === 'mushroom') {
-    ctx.fillStyle = '#e8e0d0';
-    ctx.fillRect(x - 2, y - 2, 4, 8);
-    ctx.fillStyle = '#c65a4a';
-    ctx.beginPath();
-    ctx.arc(x, y - 2, 7, Math.PI, 0);
-    ctx.fill();
-  } else if (kind === 'flint') {
-    ctx.fillStyle = '#d8d8e0';
-    ctx.beginPath();
-    ctx.moveTo(x - 7, y + 4);
-    ctx.lineTo(x, y - 7);
-    ctx.lineTo(x + 7, y + 4);
-    ctx.closePath();
-    ctx.fill();
-  } else if (kind === 'meat') {
-    ctx.fillStyle = '#c96a5a';
-    ctx.beginPath();
-    ctx.ellipse(x, y, 8, 5, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#f2e8d8';
-    ctx.beginPath();
-    ctx.arc(x + 9, y - 3, 3, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (kind === 'meal' || kind === 'stew') {
-    ctx.fillStyle = '#7a5a34';
-    ctx.beginPath();
-    ctx.ellipse(x, y + 2, 9, 4, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#e8a13a';
-    ctx.beginPath();
-    ctx.arc(x, y, 5, 0, Math.PI * 2);
-    ctx.fill();
-  }
-}
-
-function drawObjective(state) {
-  const { ctx } = state;
-  const obj = currentObjective(state);
-  ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 13px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(`✦ ${obj.text}`, CONFIG.viewWidth / 2, 96);
-  ctx.textAlign = 'left';
-}
-
-function drawMinimap(state) {
-  const { ctx, world, player } = state;
-  const w = 150;
-  const h = 104;
-  const x = CONFIG.viewWidth - w - 16;
-  const y = 16;
+function drawMinimap(ctx, state) {
+  const w = 190;
+  const h = 136;
+  const x = CONFIG.viewWidth - w - 12;
+  const y = 12;
   panel(ctx, x, y, w, h);
-  const sx = (wx) => x + (wx / CONFIG.worldWidth) * w;
-  const sy = (wy) => y + (wy / CONFIG.worldHeight) * h;
-  ctx.fillStyle = '#3f6b34';
+  const sx = w / CONFIG.worldWidth;
+  const sy = h / CONFIG.worldHeight;
+  ctx.fillStyle = '#2e4a26';
   ctx.fillRect(x + 2, y + 2, w - 4, h - 4);
-  ctx.fillStyle = '#3f7d8c';
+  const pond = state.world.pond;
+  ctx.fillStyle = '#2b6d8a';
   ctx.beginPath();
-  ctx.ellipse(sx(world.pond.x), sy(world.pond.y), 12, 7, 0, 0, Math.PI * 2);
+  ctx.ellipse(x + pond.x * sx, y + pond.y * sy, pond.r * sx, pond.r * sy * 0.72, 0, 0, Math.PI * 2);
   ctx.fill();
-  for (const f of world.fires) {
-    if (f.fuel <= 0) continue;
-    ctx.fillStyle = '#ffb347';
-    ctx.beginPath();
-    ctx.arc(sx(f.x), sy(f.y), 4, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  for (const s of world.shelters) {
-    ctx.fillStyle = '#d9c98a';
-    ctx.fillRect(sx(s.x) - 3, sy(s.y) - 3, 6, 6);
-  }
+  ctx.fillStyle = '#ffb347';
+  for (const f of state.world.fires) ctx.fillRect(x + f.x * sx - 2, y + f.y * sy - 2, 4, 4);
+  ctx.fillStyle = '#8a6a3a';
+  for (const s of state.world.shelters) ctx.fillRect(x + s.x * sx - 2, y + s.y * sy - 2, 4, 4);
+  ctx.fillStyle = '#7a5a30';
+  for (const p of state.world.palisades) ctx.fillRect(x + p.x * sx - 1, y + p.y * sy - 1, 3, 3);
+  const colors = { wolf: '#8be0ff', wisp: '#c98aff', boar: '#ffb347', bat: '#b48ae0', croaker: '#8affc9', hare: '#ffd94a', stag: '#ff5a4a' };
   for (const c of state.creatures) {
-    ctx.fillStyle = c.kind === 'wolf' ? '#b78cff' : c.kind === 'wisp' ? '#7fe0c8' : '#ff9a5a';
+    ctx.fillStyle = colors[c.kind] || '#fff';
     ctx.beginPath();
-    ctx.arc(sx(c.x), sy(c.y), 3, 0, Math.PI * 2);
+    ctx.arc(x + c.x * sx, y + c.y * sy, c.kind === 'stag' ? 4 : 2.5, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.fillStyle = '#fff';
   ctx.beginPath();
-  ctx.arc(sx(player.x), sy(player.y), 4, 0, Math.PI * 2);
+  ctx.arc(x + state.player.x * sx, y + state.player.y * sy, 3.5, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = '#fff';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.arc(sx(player.x), sy(player.y), 6, 0, Math.PI * 2);
+  ctx.arc(x + state.player.x * sx, y + state.player.y * sy, 6, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = '10px sans-serif';
-  ctx.fillText('MAP — ● you  ◆ fire  ■ shelter', x, y + h + 12);
+  ctx.fillStyle = DIM;
+  ctx.font = '11px monospace';
+  ctx.fillText('MAP — pond, fires, threats', x + 6, y + h - 6);
 }
 
-function drawMessage(state) {
-  const { ctx, world } = state;
-  ctx.fillStyle = 'rgba(30,22,14,0.85)';
-  ctx.font = 'bold 14px sans-serif';
-  const w = ctx.measureText(world.message).width + 32;
-  const x = (CONFIG.viewWidth - w) / 2;
-  ctx.fillRect(x, 116, w, 30);
-  ctx.strokeStyle = PANEL_EDGE;
-  ctx.strokeRect(x + 1, 117, w - 2, 28);
-  ctx.fillStyle = '#ffe9a8';
-  ctx.textAlign = 'center';
-  ctx.fillText(world.message, CONFIG.viewWidth / 2, 136);
-  ctx.textAlign = 'left';
-}
+const INV_ORDER = ['wood', 'stone', 'fiber', 'flint', 'berry', 'mushroom', 'herb', 'meat', 'meal', 'stew', 'bandage', 'tonic', 'rope', 'waterskin', 'heartwood'];
+const INV_ICON = {
+  wood: '🪵', stone: '🪨', fiber: '🌾', flint: '🔶', berry: '🫐', mushroom: '🍄',
+  herb: '🌿', meat: '🥩', meal: '🍲', stew: '🍲', bandage: '🩹', tonic: '🧪',
+  rope: '🪢', waterskin: '💧', heartwood: '🫀',
+};
 
-function drawCraftPanel(state) {
-  const { ctx, player, world } = state;
-  const w = 660;
-  const h = 46 + RECIPES.length * 34;
+function drawInventory(ctx, state) {
+  const p = state.player;
+  const slot = 52;
+  const shown = INV_ORDER.filter((k) => (p.inv[k] || 0) > 0 || k === 'wood' || k === 'stone');
+  const w = Math.max(8, shown.length) * (slot + 4) + 12;
   const x = (CONFIG.viewWidth - w) / 2;
-  const y = 150;
-  panel(ctx, x, y, w, h);
-  ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 16px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('— Crafting —', CONFIG.viewWidth / 2, y + 26);
-  ctx.textAlign = 'left';
-  RECIPES.forEach((r, i) => {
-    const ry = y + 40 + i * 34;
-    const affordable = canAfford(player.inv, r.cost);
-    const nearFire = r.needs !== 'campfire' || world.fires.some((f) => f.fuel > 0 && Math.hypot(f.x - player.x, f.y - player.y) < 130);
-    const owned = (r.id === 'axe' && player.hasAxe) || (r.id === 'spear' && player.hasSpear);
-    ctx.fillStyle = owned ? '#6a5a40' : affordable && nearFire ? '#e8e0d0' : '#8a7a60';
-    ctx.font = 'bold 13px sans-serif';
-    ctx.fillText(`[${r.key}] ${r.name}`, x + 16, ry + 12);
-    ctx.font = '12px sans-serif';
-    ctx.fillStyle = '#c9b896';
-    ctx.fillText(r.blurb, x + 190, ry + 12);
-    const cost = Object.entries(r.cost).map(([k, n]) => `${n} ${k}`).join(' + ');
-    ctx.fillStyle = owned ? '#6a5a40' : affordable ? '#9be37e' : '#ff8a7a';
-    ctx.textAlign = 'right';
-    ctx.fillText(owned ? 'OWNED' : r.needs === 'campfire' && !nearFire ? 'need campfire' : cost, x + w - 16, ry + 12);
-    ctx.textAlign = 'left';
+  const y = CONFIG.viewHeight - 68;
+  panel(ctx, x, y, w, 58);
+  shown.slice(0, 14).forEach((k, i) => {
+    const sx = x + 8 + i * (slot + 4);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(sx, y + 6, slot, 46);
+    ctx.strokeStyle = PANEL_EDGE;
+    ctx.strokeRect(sx + 0.5, y + 6.5, slot - 1, 45);
+    ctx.font = '15px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(INV_ICON[k] || '•', sx + slot / 2, y + 23);
+    ctx.fillStyle = INK;
+    ctx.font = '9px monospace';
+    ctx.fillText(k, sx + slot / 2, y + 36);
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText(`×${p.inv[k] || 0}`, sx + slot / 2, y + 49);
   });
-  ctx.fillStyle = '#9a8a70';
-  ctx.font = '11px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('Press a recipe key to craft · Tab to close', CONFIG.viewWidth / 2, y + h - 8);
+  ctx.fillStyle = DIM;
+  ctx.font = '11px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(`kills ${p.kills} · gathered ${p.gathered} · crafted ${p.crafted} · built ${p.built}`, 12, CONFIG.viewHeight - 76);
+  ctx.textAlign = 'right';
+  ctx.fillText('E gather · Space swing · Tab craft · F berry · C meal · X drink · G feed fire · Z sleep', CONFIG.viewWidth - 12, CONFIG.viewHeight - 76);
   ctx.textAlign = 'left';
 }
 
-function drawLowHunger(state) {
-  const { ctx } = state;
-  ctx.fillStyle = '#ffb347';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('⚠ HUNGRY — press F to eat a berry, C for a meal', CONFIG.viewWidth / 2, 158);
-  ctx.textAlign = 'left';
-}
-
-function drawLowHealth(state) {
-  const { ctx } = state;
-  const a = 0.12 + 0.08 * Math.sin(state.time * 6);
-  ctx.fillStyle = `rgba(200,30,30,${a.toFixed(3)})`;
-  ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-}
-
-function drawTitle(state) {
-  const { ctx } = state;
-  ctx.fillStyle = 'rgba(10,8,20,0.55)';
-  ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffd34d';
-  ctx.font = 'bold 64px Georgia, serif';
-  ctx.fillText('ASHEN VALE', CONFIG.viewWidth / 2, 190);
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = 'italic 22px Georgia, serif';
-  ctx.fillText('— Survive the Long Night —', CONFIG.viewWidth / 2, 228);
-  ctx.font = '15px sans-serif';
-  ctx.fillStyle = '#cfe8ff';
-  ctx.fillText('Asha the forager is stranded in a vale where the nights hunt.', CONFIG.viewWidth / 2, 280);
-  ctx.fillText('Gather by day. Build fire, torch and shelter. Cook. Fight back.', CONFIG.viewWidth / 2, 304);
-  ctx.fillText('Survive 3 nights — and mind the rain, the wisps, and your hunger.', CONFIG.viewWidth / 2, 328);
+function drawObjective(ctx, state) {
+  const text = state.lastObjective || '';
+  ctx.font = 'bold 13px monospace';
+  const w = ctx.measureText(text).width + 24;
+  panel(ctx, 12, 140, w, 30);
   ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 16px sans-serif';
-  ctx.fillText('WASD move · Shift sprint · E gather · Space swing spear · Tab craft · P pause', CONFIG.viewWidth / 2, 390);
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 20px sans-serif';
-  ctx.fillText('Press ENTER or click to begin', CONFIG.viewWidth / 2, 440);
-  ctx.fillStyle = '#9a8a70';
-  ctx.font = '12px sans-serif';
-  ctx.fillText('An original game — Ashen Vale, its art and its creatures are made for this bounty.', CONFIG.viewWidth / 2, 480);
+  ctx.textAlign = 'left';
+  ctx.fillText(`➤ ${text}`, 22, 160);
+  if (state.world.messageT > 0 && state.world.message) {
+    ctx.font = '13px monospace';
+    const mw = ctx.measureText(state.world.message).width + 24;
+    panel(ctx, 12, 176, mw, 30);
+    ctx.fillStyle = INK;
+    ctx.fillText(state.world.message, 22, 196);
+  }
+}
+
+function drawCraftMenu(ctx, state) {
+  const p = state.player;
+  const fire = nearFire(state, 170);
+  const w = 560;
+  const h = 600;
+  const x = (CONFIG.viewWidth - w) / 2;
+  const y = (CONFIG.viewHeight - h) / 2;
+  panel(ctx, x, y, w, h);
+  ctx.fillStyle = INK;
+  ctx.font = 'bold 16px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('CRAFT — spend one resource to save another', x + 18, y + 28);
+  ctx.fillStyle = DIM;
+  ctx.font = '12px monospace';
+  ctx.fillText('Wood feeds the fire, builds the wall, or becomes the spear — never all three.', x + 18, y + 48);
+  ctx.fillText(fire ? '🔥 Campfire near — cooking works.' : 'No campfire near — cooking recipes are locked.', x + 18, y + 66);
+  let cy = y + 88;
+  for (const tier of TIERS) {
+    ctx.fillStyle = '#ffb347';
+    ctx.font = 'bold 13px monospace';
+    ctx.fillText(tier.name, x + 18, cy);
+    cy += 18;
+    for (const recipe of RECIPES.filter((r) => r.tier === tier.id)) {
+      const ok = canCraft(p, recipe, !!fire);
+      const cost = Object.entries(recipe.cost)
+        .filter(([k]) => k !== 'spear')
+        .map(([k, n]) => `${n} ${k}`).join(', ') || '—';
+      ctx.fillStyle = ok ? INK : '#7a6a4a';
+      ctx.font = 'bold 12px monospace';
+      ctx.fillText(`[${recipe.key}] ${recipe.name}`, x + 18, cy);
+      ctx.font = '12px monospace';
+      ctx.fillText(cost, x + 240, cy);
+      ctx.fillStyle = DIM;
+      ctx.font = '11px monospace';
+      ctx.fillText(recipe.desc, x + 18, cy + 12);
+      cy += 27;
+    }
+    cy += 6;
+  }
+  ctx.fillStyle = DIM;
+  ctx.font = '12px monospace';
+  ctx.fillText('[8] use bandage / tonic · Tab or Esc to close', x + 18, y + h - 16);
   ctx.textAlign = 'left';
 }
 
-function drawPause(state) {
-  const { ctx } = state;
-  ctx.fillStyle = 'rgba(10,8,20,0.6)';
+function drawScreen(ctx, state, title, lines, hint) {
+  ctx.fillStyle = 'rgba(10,8,4,0.72)';
   ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
+  panel(ctx, CONFIG.viewWidth / 2 - 330, 150, 660, 340);
+  ctx.fillStyle = INK;
+  ctx.font = 'bold 34px monospace';
   ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 40px Georgia, serif';
-  ctx.fillText('Paused', CONFIG.viewWidth / 2, 320);
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = '15px sans-serif';
-  ctx.fillText('Press P to return to the Vale', CONFIG.viewWidth / 2, 360);
-  ctx.textAlign = 'left';
-}
-
-function drawSleep(state) {
-  const { ctx } = state;
-  ctx.fillStyle = 'rgba(8,10,26,0.88)';
-  ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#e8e0ff';
-  ctx.font = 'bold 34px Georgia, serif';
-  ctx.fillText('You sleep under the lean-to…', CONFIG.viewWidth / 2, 330);
-  ctx.fillStyle = '#9a8a70';
-  ctx.font = '15px sans-serif';
-  ctx.fillText('The wolves pass by in the dark. Dawn is coming.', CONFIG.viewWidth / 2, 370);
-  ctx.textAlign = 'left';
-}
-
-function drawEnd(state, won) {
-  const { ctx, player, world } = state;
-  ctx.fillStyle = won ? 'rgba(20,30,12,0.72)' : 'rgba(20,8,10,0.72)';
-  ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = won ? '#9be37e' : '#ff6b5e';
-  ctx.font = 'bold 52px Georgia, serif';
-  ctx.fillText(won ? 'DAWN BREAKS — YOU LIVED' : 'THE VALE CLAIMS YOU', CONFIG.viewWidth / 2, 280);
-  ctx.fillStyle = '#e8e0d0';
-  ctx.font = '17px sans-serif';
-  if (won) {
-    ctx.fillText('Three nights survived. Asha walks out of Ashen Vale at sunrise.', CONFIG.viewWidth / 2, 326);
-  } else {
-    ctx.fillText(world.phase === 'night' ? 'The night was too much. The Vale keeps its foragers.' : 'Hunger and hurt caught up with you.', CONFIG.viewWidth / 2, 326);
+  ctx.fillText(title, CONFIG.viewWidth / 2, 210);
+  ctx.font = '15px monospace';
+  let ly = 252;
+  for (const line of lines) {
+    ctx.fillStyle = DIM;
+    ctx.fillText(line, CONFIG.viewWidth / 2, ly);
+    ly += 26;
   }
   ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 16px sans-serif';
-  ctx.fillText(`Days survived: ${world.day} · Wolves & wisps driven off: ${player.kills} · Gathered: ${player.gathered} · Crafted: ${player.crafted}`, CONFIG.viewWidth / 2, 380);
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 18px sans-serif';
-  ctx.fillText('Press R to play again', CONFIG.viewWidth / 2, 430);
+  ctx.font = 'bold 15px monospace';
+  ctx.fillText(hint, CONFIG.viewWidth / 2, 452);
   ctx.textAlign = 'left';
+}
+
+export function drawHUD(state) {
+  const ctx = state.ctx;
+  drawVitals(ctx, state);
+  drawDayDial(ctx, state);
+  drawMinimap(ctx, state);
+  drawInventory(ctx, state);
+  if (!state.showCraft) drawObjective(ctx, state);
+  if (state.showCraft && state.mode === 'play') drawCraftMenu(ctx, state);
+  if (state.mode === 'title') {
+    drawScreen(ctx, state, 'THORNWOOD HOLLOW', [
+      'A lone forager. Four nights. One Hollow that wants you gone.',
+      'Gather by day. Build by dusk. Hold the light through the night.',
+      'Four pressures: hunger, thirst, warmth, health — all of them fall.',
+      'Rain drowns fires and fills collectors. Fog hides the hunt.',
+      'Storms throw lightning. The Hollow Stag comes on night 3.',
+      'WASD move · Shift sprint · E gather · Space swing · Tab craft',
+      'F eat berry · C eat meal · X drink · G feed fire · Z sleep by shelter',
+    ], 'Press Enter to enter the Hollow');
+  } else if (state.mode === 'pause') {
+    drawScreen(ctx, state, 'PAUSED', [
+      'The Hollow waits. It is patient. It has four nights.',
+      `Day ${state.world.day} · ${state.player.kills} kills · ${state.player.crafted} crafted · ${state.player.built} built`,
+    ], 'Press P to keep surviving');
+  } else if (state.mode === 'sleep') {
+    drawScreen(ctx, state, 'SLEEPING…', [
+      'Beneath the lean-to, the night passes in dreams of rain.',
+      '−28 hunger · −22 thirst · +28 health',
+    ], '…');
+  } else if (state.mode === 'dead') {
+    drawScreen(ctx, state, 'THE HOLLOW KEEPS YOU', [
+      `You fell on day ${state.world.day}, ${state.world.phase}.`,
+      `${state.player.kills} kills · ${state.player.gathered} gathered · ${state.player.crafted} crafted`,
+      'The wolves will remember the taste. The Hollow forgets nothing.',
+    ], 'Press Enter to try again');
+  } else if (state.mode === 'win') {
+    drawScreen(ctx, state, 'DAWN OF DAY 5 — YOU HELD THE HOLLOW', [
+      'Four nights. Storm, fog, wolves, wisps — and the Stag.',
+      `${state.player.kills} kills · ${state.player.gathered} gathered · ${state.player.crafted} crafted · ${state.player.built} built`,
+      'The Hollow lets you walk out. It does not let many.',
+    ], 'Press Enter to play again');
+  }
 }
