@@ -1,6 +1,6 @@
-// random.js — a tiny seeded RNG (mulberry32) so the world, the weather and
-// the screenshot scenes are deterministic for a given seed.
-export function makeRng(seed) {
+// random.js — a tiny seeded RNG (mulberry32) so the world, the weather
+// rolls and the screenshot scenes are the same for the same seed, every run.
+export function mulberry32(seed) {
   let a = seed >>> 0;
   return function next() {
     a |= 0;
@@ -11,28 +11,6 @@ export function makeRng(seed) {
   };
 }
 
-export function pick(rng, arr) {
-  return arr[Math.floor(rng() * arr.length)];
-}
-
-export function range(rng, min, max) {
-  return min + rng() * (max - min);
-}
-
-export function intRange(rng, min, max) {
-  return min + Math.floor(rng() * (max - min + 1));
-}
-
-export function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-export function dist(ax, ay, bx, by) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  return Math.sqrt(dx * dx + dy * dy);
-}
-
-export function angleTo(ax, ay, bx, by) {
-  return Math.atan2(by - ay, bx - ax);
+export function pick(rng, list) {
+  return list[Math.floor(rng() * list.length)];
 }
