@@ -1,8 +1,8 @@
 # Ashen Vale — Survive the Long Night
 
 [![Competition](https://make.fun/badge/best-survival-game-20261130-2200.svg)](https://make.fun/bounty/best-survival-game-20261130-2200)
-[![Rank](https://make.fun/badge/best-survival-game-20261130-2200/diboyy/best-survival-game-20261130-2200-entry-v2/rank.svg)](https://make.fun/bounty/best-survival-game-20261130-2200)
-[![Reward](https://make.fun/badge/best-survival-game-20261130-2200/diboyy/best-survival-game-20261130-2200-entry-v2/reward.svg)](https://make.fun/bounty/best-survival-game-20261130-2200)
+[![Rank](https://make.fun/badge/best-survival-game-20261130-2200/diboyy/best-survival-game-20261130-2200-entry/rank.svg)](https://make.fun/bounty/best-survival-game-20261130-2200)
+[![Reward](https://make.fun/badge/best-survival-game-20261130-2200/diboyy/best-survival-game-20261130-2200-entry/reward.svg)](https://make.fun/bounty/best-survival-game-20261130-2200)
 
 An original top-down survival game for the [best survival game bounty](https://make.fun/bounty/best-survival-game-20261130-2200): **Asha**, a lone forager stranded in the **Vale of Ashen**, must gather wood, stone, fiber, berries, mushrooms and flint by day, craft tools, fire and shelter, and hold off the **Gloomwolves** and **Mire Wisps** through the night — while the **Thornback Boars** charge by day and the rain tries to drown her fire. Survive 3 nights to win.
 
