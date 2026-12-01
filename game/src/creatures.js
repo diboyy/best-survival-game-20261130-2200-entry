@@ -1,95 +1,229 @@
-// Gloomwolves: the night threat. They spawn at the dark edges after dusk,
-// hunt the player, but will not step into campfire light — the fire is the
-// answer gathering and crafting built toward. A spear drives them off.
-import { FIRE_LIGHT_RADIUS, PLAYER_RADIUS, WOLF_DAMAGE, WOLF_HP, WORLD_H, WORLD_W } from './config.js';
+// creatures.js — the Vale's hunters. Three creatures you can tell apart at a
+// glance, each with its own answer: wolves fear firelight, wisps fear torch
+// light, boars fear nothing but a spear.
+import { CONFIG } from './config.js';
+import { insideFirelight, setMessage } from './world.js';
+import { hurtPlayer } from './player.js';
+import { dist, angleTo, clamp } from './random.js';
 
-const WOLF_SPEED_DAY = 0; // wolves only hunt at night
-const WOLF_SPEED_NIGHT = 132;
-const WOLF_ATTACK_RANGE = 34;
-const WOLF_ATTACK_COOLDOWN = 1.1;
+export function createCreature(kind, x, y) {
+  const base = {
+    kind, x, y,
+    vx: 0, vy: 0, kx: 0, ky: 0,
+    hp: 1, radius: 16,
+    flashT: 0, attackT: 0, boltT: 0, stateT: 0,
+    wanderAngle: Math.random() * Math.PI * 2,
+    phase: 0,
+  };
+  if (kind === 'wolf') { base.hp = CONFIG.wolfHealth; base.radius = 18; }
+  if (kind === 'wisp') { base.hp = CONFIG.wispHealth; base.radius = 13; }
+  if (kind === 'boar') { base.hp = CONFIG.boarHealth; base.radius = 20; }
+  return base;
+}
 
-export function createWolves(world, rng) {
-  const list = [];
-  let spawnTimer = 0;
-
-  function spawnOne(player) {
-    const edge = rng.int(0, 3);
-    let x = 0;
-    let y = 0;
-    if (edge === 0) { x = rng.range(0, WORLD_W); y = 40; }
-    if (edge === 1) { x = rng.range(0, WORLD_W); y = WORLD_H - 40; }
-    if (edge === 2) { x = 40; y = rng.range(0, WORLD_H); }
-    if (edge === 3) { x = WORLD_W - 40; y = rng.range(0, WORLD_H); }
-    // Never spawn on top of the player.
-    if (Math.hypot(x - player.x, y - player.y) < 420) {
-      x = (x + WORLD_W / 2) % WORLD_W;
-      y = (y + WORLD_H / 2) % WORLD_H;
+// Night spawns: wolves hunt in the dark, wisps drift in later. Day spawns
+// boars that charge anyone who wanders too close.
+export function updateSpawns(state, dt) {
+  const { world, player } = state;
+  if (world.phase === 'night') {
+    world.wolfTimer -= dt;
+    world.wispTimer -= dt;
+    const wolves = state.creatures.filter((c) => c.kind === 'wolf').length;
+    if (world.wolfTimer <= 0 && wolves < CONFIG.wolfMaxNight) {
+      world.wolfTimer = CONFIG.wolfNightSpawnInterval * (0.8 + world.rng() * 0.5);
+      spawnAtEdge(state, 'wolf');
     }
-    list.push({
-      x, y, hp: WOLF_HP, attackCooldown: 0, flash: 0,
-      phase: rng.range(0, 6.28), circling: rng.pick([-1, 1]),
+    const wisps = state.creatures.filter((c) => c.kind === 'wisp').length;
+    if (world.wispTimer <= 0 && wisps < CONFIG.wispMaxNight) {
+      world.wispTimer = CONFIG.wispNightSpawnInterval * (0.8 + world.rng() * 0.5);
+      spawnAtEdge(state, 'wisp');
+    }
+  }
+  if (world.phase === 'day') {
+    world.boarTimer -= dt;
+    const boars = state.creatures.filter((c) => c.kind === 'boar').length;
+    if (world.boarTimer <= 0 && boars < CONFIG.boarDayMax) {
+      world.boarTimer = 14 + world.rng() * 10;
+      spawnAtEdge(state, 'boar');
+    }
+  }
+}
+
+function spawnAtEdge(state, kind) {
+  const { player, world } = state;
+  const ang = world.rng() * Math.PI * 2;
+  const r = 520 + world.rng() * 160;
+  let x = clamp(player.x + Math.cos(ang) * r, 60, CONFIG.worldWidth - 60);
+  let y = clamp(player.y + Math.sin(ang) * r, 60, CONFIG.worldHeight - 60);
+  state.creatures.push(createCreature(kind, x, y));
+  if (kind === 'wolf') {
+    state.audio?.growl();
+    // Announce the direction the hunt comes from, so the player can turn
+    // toward the danger before it arrives on screen.
+    const dx = x - player.x;
+    const dy = y - player.y;
+    const dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'east' : 'west') : (dy > 0 ? 'south' : 'north');
+    setMessage(world, `A Gloomwolf approaches from the ${dir}!`);
+  }
+}
+
+export function updateCreatures(state, dt) {
+  const { player, world } = state;
+  for (const c of state.creatures) {
+    c.flashT = Math.max(0, c.flashT - dt);
+    c.attackT = Math.max(0, c.attackT - dt);
+    c.boltT = Math.max(0, c.boltT - dt);
+    c.stateT += dt;
+    // Knockback from the spear decays.
+    c.x += c.kx * dt;
+    c.y += c.ky * dt;
+    c.kx *= 0.86;
+    c.ky *= 0.86;
+
+    if (c.kind === 'wolf') updateWolf(state, c, dt);
+    else if (c.kind === 'wisp') updateWisp(state, c, dt);
+    else updateBoar(state, c, dt);
+
+    // Snares catch wolves (and boars) that blunder onto them.
+    for (const s of world.snares) {
+      if (s.armed && (c.kind === 'wolf' || c.kind === 'boar') && dist(c.x, c.y, s.x, s.y) < CONFIG.snareTriggerRadius) {
+        s.armed = false;
+        c.hp = 0;
+        state.audio?.snare();
+        state.floats.push({ x: s.x, y: s.y - 24, text: 'Snare caught it!', color: '#ffe9a8', t: 1.2 });
+      }
+    }
+  }
+  // Remove the dead (killed by spear or snare).
+  for (let i = state.creatures.length - 1; i >= 0; i--) {
+    const c = state.creatures[i];
+    if (c.hp <= 0) {
+      const wasBoar = c.kind === 'boar';
+      state.creatures.splice(i, 1);
+      player.kills += 1;
+      if (wasBoar) {
+        player.inv.meat = (player.inv.meat || 0) + 2;
+        state.floats.push({ x: c.x, y: c.y - 30, text: '+2 Meat', color: '#ffb08a', t: 1.2 });
+      } else {
+        state.floats.push({ x: c.x, y: c.y - 30, text: c.kind === 'wolf' ? 'Wolf driven off!' : 'Wisp scattered!', color: '#e8e0ff', t: 1.2 });
+      }
+    }
+  }
+  // Dawn: the night's hunters melt back into the dark.
+  if (world.phase === 'dawn' && world.phaseT < dt + 0.01) {
+    state.creatures = state.creatures.filter((c) => c.kind === 'boar');
+  }
+}
+
+function updateWolf(state, c, dt) {
+  const { player, world } = state;
+  const d = dist(c.x, c.y, player.x, player.y);
+  const inLight = insideFirelight(world, c.x, c.y);
+  const fire = world.fires.find((f) => f.fuel > 0 && dist(f.x, f.y, c.x, c.y) < CONFIG.fireLightRadius);
+  // Wolves circle the firelight's edge, probing for a gap — they never cross it.
+  if (fire && d > CONFIG.fireLightRadius * 0.7) {
+    const ang = angleTo(fire.x, fire.y, c.x, c.y) + dt * 0.5;
+    const target = CONFIG.fireLightRadius * 0.95;
+    c.x += (Math.cos(ang) * target + fire.x - c.x) * dt * 0.8;
+    c.y += (Math.sin(ang) * target + fire.y - c.y) * dt * 0.8;
+    return;
+  }
+  if (inLight) {
+    // Pushed out of the glow: back away from the fire.
+    const f = world.fires[0];
+    const ang = angleTo(f.x, f.y, c.x, c.y);
+    c.x += Math.cos(ang) * CONFIG.wolfSpeed * dt;
+    c.y += Math.sin(ang) * CONFIG.wolfSpeed * dt;
+    return;
+  }
+  // Hunt the player.
+  const ang = angleTo(c.x, c.y, player.x, player.y);
+  const speed = d > 260 ? CONFIG.wolfSpeed * 1.15 : CONFIG.wolfSpeed;
+  c.x += Math.cos(ang) * speed * dt;
+  c.y += Math.sin(ang) * speed * dt;
+  c.face = Math.cos(ang) > 0 ? 1 : -1;
+  if (d < c.radius + CONFIG.playerRadius + 6 && c.attackT <= 0) {
+    c.attackT = CONFIG.wolfAttackCooldown;
+    hurtPlayer(state, CONFIG.wolfDamage, 'A Gloomwolf bit you!');
+    state.audio?.bite();
+  }
+}
+
+function updateWisp(state, c, dt) {
+  const { player } = state;
+  const d = dist(c.x, c.y, player.x, player.y);
+  // Wisps keep their distance from torchlight and firelight alike.
+  const torchNear = player.torchLit && d < CONFIG.torchLightRadius * 0.9;
+  if (torchNear) {
+    const ang = angleTo(player.x, player.y, c.x, c.y);
+    c.x += Math.cos(ang) * CONFIG.wispSpeed * 1.3 * dt;
+    c.y += Math.sin(ang) * CONFIG.wispSpeed * 1.3 * dt;
+    return;
+  }
+  // Drift in a lazy sine, closing to bolt range, then fire a spore bolt.
+  c.phase += dt * 2;
+  const ang = angleTo(c.x, c.y, player.x, player.y);
+  const want = 190;
+  const radial = d > want + 20 ? 1 : d < want - 20 ? -0.6 : 0;
+  c.x += (Math.cos(ang) * radial + Math.cos(ang + Math.PI / 2) * 0.6 * Math.sin(c.phase)) * CONFIG.wispSpeed * dt;
+  c.y += (Math.sin(ang) * radial + Math.sin(ang + Math.PI / 2) * 0.6 * Math.sin(c.phase)) * CONFIG.wispSpeed * dt;
+  if (d < 320 && c.boltT <= 0) {
+    c.boltT = 2.4;
+    state.bolts.push({
+      x: c.x, y: c.y,
+      vx: Math.cos(ang) * 230, vy: Math.sin(ang) * 230,
+      life: 2.2, kind: 'spore',
     });
+    state.audio?.spit();
   }
+}
 
-  function inFirelight(x, y) {
-    for (const fire of world.state.fires) {
-      if (fire.fuel > 0 && Math.hypot(fire.x - x, fire.y - y) < FIRE_LIGHT_RADIUS) return true;
-    }
-    return false;
-  }
-
-  // Returns true when a wolf lands a hit on the player.
-  function step(dt, player, night) {
-    let hitPlayer = false;
-    if (night) {
-      spawnTimer -= dt;
-      const cap = world.state.day === 1 ? 2 : 3;
-      if (spawnTimer <= 0 && list.length < cap) {
-        spawnOne(player);
-        spawnTimer = 9;
+function updateBoar(state, c, dt) {
+  const { player } = state;
+  const d = dist(c.x, c.y, player.x, player.y);
+  if (d < 130 && c.stateT > 0.6) {
+    // Charge! Telegraphed by a pawing pause, then a rush.
+    if (c.stateT < 1.1) {
+      c.charging = true;
+      const ang = angleTo(c.x, c.y, player.x, player.y);
+      c.chargeAng = ang;
+    } else if (c.charging) {
+      c.x += Math.cos(c.chargeAng) * CONFIG.boarChargeSpeed * dt;
+      c.y += Math.sin(c.chargeAng) * CONFIG.boarChargeSpeed * dt;
+      if (d < c.radius + CONFIG.playerRadius + 4 && c.attackT <= 0) {
+        c.attackT = 1.4;
+        c.charging = false;
+        c.stateT = 0;
+        hurtPlayer(state, CONFIG.boarDamage, 'A Thornback Boar charged you!');
       }
+      if (c.stateT > 1.9) { c.charging = false; c.stateT = 0; }
     }
-    for (const wolf of list) {
-      if (wolf.hp <= 0) continue;
-      if (wolf.flash > 0) wolf.flash -= dt;
-      if (wolf.attackCooldown > 0) wolf.attackCooldown -= dt;
-      const dx = player.x - wolf.x;
-      const dy = player.y - wolf.y;
-      const d = Math.max(1, Math.hypot(dx, dy));
-      const speed = night ? WOLF_SPEED_NIGHT : WOLF_SPEED_DAY;
-      if (speed > 0) {
-        if (inFirelight(wolf.x, wolf.y)) {
-          // Circle the firelight's edge, looking for a gap — never step in.
-          const fire = world.state.fires[0];
-          const fx = fire ? (wolf.x - fire.x) : dx;
-          const fy = fire ? (wolf.y - fire.y) : dy;
-          const fd = Math.max(1, Math.hypot(fx, fy));
-          wolf.x += (-fy / fd) * wolf.circling * speed * 0.55 * dt + (fx / fd) * 12 * dt;
-          wolf.y += (fx / fd) * wolf.circling * speed * 0.55 * dt + (fy / fd) * 12 * dt;
-        } else {
-          wolf.x += (dx / d) * speed * dt;
-          wolf.y += (dy / d) * speed * dt;
-        }
-      }
-      if (d < WOLF_ATTACK_RANGE + PLAYER_RADIUS && wolf.attackCooldown <= 0) {
-        wolf.attackCooldown = WOLF_ATTACK_COOLDOWN;
-        hitPlayer = true;
-      }
+  } else if (!c.charging) {
+    // Wander the meadow, grazing.
+    if (c.stateT > 2.5) {
+      c.stateT = 0;
+      c.wanderAngle = Math.random() * Math.PI * 2;
     }
-    // Remove the fallen; a dawn sweep clears stragglers when night ends.
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i].hp <= 0) list.splice(i, 1);
-    }
-    if (!night && list.length > 0) list.length = 0;
-    return hitPlayer;
+    c.x += Math.cos(c.wanderAngle) * CONFIG.boarSpeed * 0.45 * dt;
+    c.y += Math.sin(c.wanderAngle) * CONFIG.boarSpeed * 0.45 * dt;
   }
+  c.x = clamp(c.x, 40, CONFIG.worldWidth - 40);
+  c.y = clamp(c.y, 40, CONFIG.worldHeight - 40);
+}
 
-  function damagePlayer(player) {
-    player.hp = Math.max(0, player.hp - WOLF_DAMAGE);
-    player.hurtFlash = 0.35;
+// Spore bolts fly, drain hunger on hit, and fizzle on the ground.
+export function updateBolts(state, dt) {
+  const { player } = state;
+  for (let i = state.bolts.length - 1; i >= 0; i--) {
+    const b = state.bolts[i];
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+    if (b.life <= 0) { state.bolts.splice(i, 1); continue; }
+    if (dist(b.x, b.y, player.x, player.y) < CONFIG.playerRadius + 8) {
+      state.bolts.splice(i, 1);
+      player.hunger = clamp(player.hunger - CONFIG.wispBoltHungerDrain, 0, CONFIG.playerMaxHunger);
+      hurtPlayer(state, CONFIG.wispBoltDamage, 'A wisp spore burst — hunger drained!');
+    }
   }
-
-  function reset() { list.length = 0; spawnTimer = 2; }
-
-  return { list, step, damagePlayer, reset, inFirelight };
 }
