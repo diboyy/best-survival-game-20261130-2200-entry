@@ -1,20 +1,38 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
-<title>Emberfall — Survive the Long Night</title>
+<title>Ashen Vale — Survive the Long Night</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1a12; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  /* Read aloud, never shown: the status line screen readers announce. */
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #14101c;
+    height: 100%;
+    overflow: hidden;
+    font-family: Georgia, 'Times New Roman', serif;
+  }
+  #wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100vh;
+  }
+  canvas {
+    width: 1280px;
+    height: 720px;
+    max-width: 100vw;
+    max-height: 100vh;
+    image-rendering: auto;
+    background: #1c2416;
+    box-shadow: 0 0 60px rgba(0, 0, 0, 0.8);
+    cursor: crosshair;
+  }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Emberfall: gather wood, stone and berries by day, build a campfire and a spear, and survive the Gloomwolves at night"></canvas>
-<p id="status" role="status" aria-live="polite"></p>
+<div id="wrap"><canvas id="game"></canvas></div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>
