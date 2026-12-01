@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
 const portIndex = process.argv.indexOf('--port');
-const requested = portIndex === -1 ? 8080 : Number(process.argv[portIndex + 1]);
+const requested = portIndex === -1 ? 8080 : Number(process.argv[Number(portIndex) + 1]);
 const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
 
 const MIME = {
