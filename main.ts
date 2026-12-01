@@ -1,17 +1,17 @@
-// main.ts — the entry program for Ashen Vale (Node 22, standard library only).
-// It copies game/ and screenshots/ from beside this file to /output and writes
-// /output/dossier.json with the kit's buildDossier library, so the judge reads
-// exactly what the game ships. Outside the grader, MAKEFUN_OUTPUT_DIR stands
-// in for /output:
+// main.ts — the entry program for Thornwood Hollow (Node 22, stdlib only).
+// It copies game/ and screenshots/ from beside this file to /output and
+// writes /output/dossier.json with the kit's buildDossier library, so the
+// judge reads exactly what the game ships. Outside the grader,
+// MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 //
-// The program runs twice and both runs must write the same bytes: the copy is
-// a plain file copy and buildDossier is deterministic, so they do. Before it
-// copies anything it pre-flights the hand-in (index.html present and within
-// its cap, 3–4 screenshots within theirs, no symlinks in game/), and after
-// writing the dossier it rebuilds it once more in memory and compares bytes,
-// so a broken or non-deterministic hand-in fails here, loudly, instead of
-// at grade time.
+// The program runs twice and both runs must write the same bytes: the copy
+// is a plain file copy and buildDossier is deterministic, so they do. Before
+// it copies anything it pre-flights the hand-in (index.html present and
+// within its cap, 3–4 screenshots within theirs, no symlinks in game/), and
+// after writing the dossier it rebuilds it once more in memory and compares
+// bytes, so a broken or non-deterministic hand-in fails here, loudly,
+// instead of at grade time.
 
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -57,6 +57,23 @@ function preflight(): string[] {
     }
   };
   walk(join(here, 'game'));
+  // The screenshots must be exactly the ones shots.json stages: a stray or
+  // renamed shot would hand the judge a scene the game never staged.
+  const shotsJson = join(here, 'shots.json');
+  if (existsSync(shotsJson)) {
+    try {
+      const staged = JSON.parse(readFileSync(shotsJson, 'utf8')).map((s: { name: string }) => s.name);
+      const onDisk = readdirSync(shotsDir).filter((n) => !n.startsWith('.'));
+      for (const name of staged) {
+        if (!onDisk.includes(name)) problems.push(`shots.json stages ${name} but screenshots/${name} is missing`);
+      }
+      for (const name of onDisk) {
+        if (!staged.includes(name)) problems.push(`screenshots/${name} is not staged in shots.json`);
+      }
+    } catch {
+      problems.push('shots.json is not valid JSON');
+    }
+  }
   return problems;
 }
 
