@@ -1,424 +1,392 @@
-// player.js — Asha, the forager of Ashen Vale: movement, hunger and health,
-// the inventory, gathering, crafting, eating and the spear swing. Every
-// spend is a choice: wood that feeds the fire cannot become a spear.
-import { CONFIG, INVENTORY_SLOTS } from './config.js';
-import { RECIPES, recipeById, canAfford, payCost } from './craft.js';
-import { nearestNode, nearestFire, nearestShelter, insideFirelight, clampToWorld, setMessage } from './world.js';
-import { clamp, dist } from './random.js';
+// player.js — movement, the four vitals, gathering, crafting, eating and
+// drinking, the spear swing, and building. The vitals are the game: hunger
+// and thirst always fall, warmth falls at night and in bad weather, and
+// health is what all three failures spend.
+import { CONFIG } from './config.js';
+import { RECIPES, canCraft, payCost, recipeByKey } from './craft.js';
+import { isNight, setMessage } from './world.js';
+import { isDown, wasPressed } from './input.js';
+import { sfx } from './audio.js';
 
 export function createPlayer(x, y) {
-  const inv = {};
-  for (const k of INVENTORY_SLOTS) inv[k] = 0;
   return {
-    x, y,
-    vx: 0, vy: 0,
-    face: 1, // 1 right, -1 left
-    moving: false,
-    sprinting: false,
-    health: CONFIG.playerMaxHealth,
-    hunger: CONFIG.playerMaxHunger,
-    inv,
-    hasAxe: false,
-    hasSpear: false,
-    torchLit: false,
-    torchFuel: 0,
-    swingT: 0, // seconds since swing started (0 = not swinging)
-    swingAngle: 0,
-    gatherT: 0, // progress on current node
-    gatherTarget: null,
-    hurtT: 0,
-    eatFlashT: 0,
-    sleeping: false,
-    kills: 0,
-    gathered: 0,
-    crafted: 0,
-    steps: 0,
+    x, y, vx: 0, vy: 0, face: 1, angle: 0,
+    health: 100, hunger: 100, thirst: 100, warmth: 100,
+    inv: {},
+    hasAxe: false, hasSpear: false, hasLance: false,
+    torchLit: false, torchFuel: 0,
+    sickT: 0, hurtT: 0, swingT: 0, swingAngle: 0, swingCd: 0,
+    gatherTarget: null, gatherT: 0, gatherNeed: 1,
+    gathered: 0, crafted: 0, built: 0, kills: 0,
+    speedMul: 1, slowT: 0,
   };
 }
 
 export function addItem(player, kind, n) {
-  player.inv[kind] = (player.inv[kind] || 0) + n;
+  player.inv[kind] = (player.inv[kind] || 0) + (n || 1);
+  if (player.inv[kind] <= 0) delete player.inv[kind];
 }
 
-export function updatePlayer(state, dt) {
-  const { player, world, input } = state;
-  if (player.sleeping) return; // sleeping skips the night in main.js
-
-  // --- movement (WASD / arrows, Shift to sprint, sprint costs hunger) ---
-  let mx = 0;
-  let my = 0;
-  if (input.keys['w'] || input.keys['arrowup']) my -= 1;
-  if (input.keys['s'] || input.keys['arrowdown']) my += 1;
-  if (input.keys['a'] || input.keys['arrowleft']) mx -= 1;
-  if (input.keys['d'] || input.keys['arrowright']) mx += 1;
-  const len = Math.hypot(mx, my) || 1;
-  player.sprinting = !!input.keys['shift'] && (mx !== 0 || my !== 0) && player.hunger > 5;
-  const speed = CONFIG.playerSpeed * (player.sprinting ? CONFIG.playerSprintMultiplier : 1);
-  player.moving = mx !== 0 || my !== 0;
-  if (player.moving) {
-    player.x += (mx / len) * speed * dt;
-    player.y += (my / len) * speed * dt;
-    if (mx !== 0) player.face = mx > 0 ? 1 : -1;
-    player.steps += dt;
+export function nearFire(state, radius) {
+  const r = radius || 150;
+  for (const f of state.world.fires) {
+    const dx = f.x - state.player.x;
+    const dy = f.y - state.player.y;
+    if (dx * dx + dy * dy < r * r) return f;
   }
-  // Mouse aim: the spear swings toward the cursor.
-  const cam = state.camera;
-  const wx = cam.x + input.mouse.x;
-  const wy = cam.y + input.mouse.y;
-  player.aimAngle = Math.atan2(wy - player.y, wx - player.x);
-
-  const p = clampToWorld(player.x, player.y, CONFIG.playerRadius);
-  player.x = p.x;
-  player.y = p.y;
-
-  // --- hunger / health ---
-  let drain = CONFIG.hungerDrainPerSecond;
-  if (world.phase === 'night') drain *= CONFIG.hungerDrainNightMultiplier;
-  if (player.sprinting) drain *= CONFIG.hungerDrainSprintMultiplier;
-  player.hunger = clamp(player.hunger - drain * dt, 0, CONFIG.playerMaxHunger);
-  if (player.hunger <= 0) {
-    player.health = clamp(player.health - CONFIG.starveDamagePerSecond * dt, 0, CONFIG.playerMaxHealth);
-  }
-  // Shelter shade heals a little while you rest beside it.
-  if (nearestShelter(world, player.x, player.y, 90)) {
-    player.health = clamp(player.health + CONFIG.healthRegenNearShelter * dt, 0, CONFIG.playerMaxHealth);
-  }
-  if (player.hurtT > 0) player.hurtT -= dt;
-  if (player.eatFlashT > 0) player.eatFlashT -= dt;
-
-  // Torch burns down; relight with fiber while it still smoulders.
-  if (player.torchLit) {
-    player.torchFuel -= dt;
-    if (player.torchFuel <= 0) {
-      player.torchLit = false;
-      setMessage(world, 'Your torch burned out — craft another, or relight it with fiber.');
-    }
-  }
-
-  // --- spear swing ---
-  if (player.swingT > 0) player.swingT -= dt;
-  if ((input.keys[' '] || input.mouse.down) && player.hasSpear && player.swingT <= 0) {
-    player.swingT = CONFIG.spearCooldown;
-    player.swingAngle = player.aimAngle;
-    state.audio?.swing();
-    swingHit(state);
-  }
-
-  // --- gathering (E, hold or tap) ---
-  if (input.keys['e']) {
-    gatherTick(state, dt);
-  } else {
-    player.gatherT = 0;
-    player.gatherTarget = null;
-  }
-
-  // --- one-tap actions ---
-  if (input.pressed['f']) eatBerry(state);
-  if (input.pressed['c']) eatMeal(state);
-  if (input.pressed['r']) relightTorch(state);
-  for (const recipe of RECIPES) {
-    if (input.pressed[recipe.key]) tryCraft(state, recipe.id);
-  }
-  // Feed the nearest fire with a wood (hold Q near a fire).
-  if (input.keys['q']) feedFire(state, dt);
-
-  // Thorn bushes bite anyone who brushes through them.
-  for (const n of world.nodes) {
-    if (n.kind === 'thorn' && dist(n.x, n.y, player.x, player.y) < 34 && player.hurtT <= 0) {
-      hurtPlayer(state, 4, 'Thorns scratch you (-4 health).');
-    }
-  }
-
-  // Sleep in a shelter (Z beside it): skip the night for hunger + a heal.
-  if (input.pressed['z']) trySleep(state);
-
-  if (player.health <= 0) state.mode = 'dead';
+  return null;
 }
 
-function gatherTick(state, dt) {
-  const { player, world } = state;
-  const node = nearestNode(world, player.x, player.y, CONFIG.gatherRange + 26);
-  if (!node) {
-    // Nothing to gather — maybe a fire to feed or a node just out of reach.
-    player.gatherT = 0;
-    player.gatherTarget = null;
-    return;
+function nearShelter(state) {
+  for (const s of state.world.shelters) {
+    const dx = s.x - state.player.x;
+    const dy = s.y - state.player.y;
+    if (dx * dx + dy * dy < 130 * 130) return s;
   }
-  if (player.gatherTarget !== node) {
-    player.gatherTarget = node;
-    player.gatherT = 0;
+  return null;
+}
+
+function nearCollector(state) {
+  for (const c of state.world.collectors) {
+    const dx = c.x - state.player.x;
+    const dy = c.y - state.player.y;
+    if (dx * dx + dy * dy < 110 * 110) return c;
   }
-  const speed = player.hasAxe ? CONFIG.axeSpeedMultiplier : 1;
-  player.gatherT += dt * speed;
-  const need = 0.55; // seconds of work per hit
-  if (player.gatherT >= need) {
-    player.gatherT = 0;
-    node.hp -= 1;
-    player.gathered += 1;
-    state.audio?.chop();
-    const yieldFor = { tree: 'wood', rock: 'stone', bush: 'berry', fiber: 'fiber', mushroom: 'mushroom' };
-    const kind = yieldFor[node.kind];
-    let n = node.kind === 'tree' ? 2 : 1;
-    if (node.kind === 'rock' && world.rng() < 0.35) {
-      addItem(player, 'flint', 1);
-      state.floats.push({ x: node.x, y: node.y - 30, text: '+1 Flint', color: '#d8d8e0', t: 1 });
-    }
-    addItem(player, kind, n);
-    state.floats.push({ x: node.x, y: node.y - 14, text: `+${n} ${kind}`, color: '#ffe9a8', t: 1 });
-    spawnChips(state, node);
-    if (node.hp <= 0) {
-      world.nodes.splice(world.nodes.indexOf(node), 1);
-      state.floats.push({ x: node.x, y: node.y - 44, text: node.kind === 'tree' ? 'Tree felled!' : 'Depleted', color: '#cfe8ff', t: 1.2 });
-    }
+  return null;
+}
+
+function nearestNode(state) {
+  let best = null;
+  let bestD = CONFIG.gatherRange * CONFIG.gatherRange;
+  for (const n of state.world.nodes) {
+    const dx = n.x - state.player.x;
+    const dy = n.y - state.player.y;
+    const d = dx * dx + dy * dy;
+    if (d < bestD) { bestD = d; best = n; }
+  }
+  return best;
+}
+
+function nodeYield(node) {
+  switch (node.kind) {
+    case 'tree': return { wood: 2 };
+    case 'rock': return node.flint ? { stone: 2, flint: 1 } : { stone: 2 };
+    case 'bush': return { berry: 2 };
+    case 'fiber': return { fiber: 2 };
+    case 'mushroom': return { mushroom: 1 };
+    case 'herb': return { herb: 1 };
+    default: return {};
   }
 }
 
-function spawnChips(state, node) {
-  for (let i = 0; i < 6; i++) {
+function nodeLabel(node) {
+  return node.kind === 'tree' ? 'pine' : node.kind === 'rock' ? 'rock'
+    : node.kind === 'bush' ? 'berry bush' : node.kind === 'fiber' ? 'fiber grass'
+    : node.kind === 'mushroom' ? 'mushroom' : 'herb';
+}
+
+function floatText(state, x, y, text, color) {
+  state.floats.push({ x, y, text, color: color || '#ffe9a8', t: 1.2 });
+}
+
+function burst(state, x, y, color, n) {
+  for (let i = 0; i < (n || 8); i += 1) {
     state.particles.push({
-      x: node.x, y: node.y - 10,
-      vx: (state.world.rng() - 0.5) * 120, vy: -state.world.rng() * 90,
-      life: 0.5, maxLife: 0.5,
-      color: node.kind === 'tree' ? '#8a5a2b' : node.kind === 'rock' ? '#9aa0ad' : '#7ec850',
-      size: 3 + state.world.rng() * 3,
+      x, y,
+      vx: (Math.random() - 0.5) * 160, vy: (Math.random() - 0.5) * 160,
+      t: 0.5 + Math.random() * 0.4, color: color || '#ffd27a',
     });
   }
 }
 
-function swingHit(state) {
-  const { player } = state;
-  let hitAny = false;
-  for (const c of state.creatures) {
-    const d = dist(player.x, player.y, c.x, c.y);
-    if (d > CONFIG.spearRange + c.radius) continue;
-    const ang = Math.atan2(c.y - player.y, c.x - player.x);
-    let diff = Math.abs(ang - player.swingAngle);
-    if (diff > Math.PI) diff = Math.PI * 2 - diff;
-    if (diff > CONFIG.spearArc) continue;
-    c.hp -= CONFIG.spearDamage;
-    c.flashT = 0.18;
-    c.kx = Math.cos(ang) * 260;
-    c.ky = Math.sin(ang) * 260;
-    state.floats.push({ x: c.x, y: c.y - 24, text: 'Hit!', color: '#ffd34d', t: 0.8 });
-    state.audio?.hit();
-    hitAny = true;
-    if (c.hp <= 0) killCreature(state, c);
-  }
-  if (!hitAny) state.audio?.whoosh();
-}
-
-function killCreature(state, c) {
-  const { player, world } = state;
-  state.creatures.splice(state.creatures.indexOf(c), 1);
-  player.kills += 1;
-  state.audio?.kill();
-  for (let i = 0; i < 10; i++) {
-    state.particles.push({
-      x: c.x, y: c.y,
-      vx: (world.rng() - 0.5) * 200, vy: (world.rng() - 0.5) * 200,
-      life: 0.6, maxLife: 0.6,
-      color: c.kind === 'wolf' ? '#8d7bd8' : c.kind === 'wisp' ? '#7fe0c8' : '#c98a5a',
-      size: 3 + world.rng() * 4,
-    });
-  }
-  if (c.kind === 'boar') {
-    addItem(player, 'meat', 2);
-    state.floats.push({ x: c.x, y: c.y - 30, text: '+2 Meat', color: '#ffb08a', t: 1.2 });
-    setMessage(world, 'Boar down! +2 Meat — cook a stew at a campfire.');
-  } else {
-    state.floats.push({ x: c.x, y: c.y - 30, text: c.kind === 'wolf' ? 'Wolf driven off!' : 'Wisp scattered!', color: '#e8e0ff', t: 1.2 });
-  }
-  checkObjectives(state);
-}
-
-export function hurtPlayer(state, dmg, msg) {
-  const { player, world } = state;
-  if (player.hurtT > 0) return;
-  player.health = clamp(player.health - dmg, 0, CONFIG.playerMaxHealth);
-  player.hurtT = 0.7;
-  state.audio?.hurt();
-  state.floats.push({ x: player.x, y: player.y - 30, text: `-${dmg}`, color: '#ff6b5e', t: 1 });
-  if (msg) setMessage(world, msg);
-  if (player.health <= 0) state.mode = 'dead';
-}
-
-function eatBerry(state) {
-  const { player } = state;
-  if ((player.inv.berry || 0) <= 0) return;
-  player.inv.berry -= 1;
-  player.hunger = clamp(player.hunger + 20, 0, CONFIG.playerMaxHunger);
-  player.eatFlashT = 0.5;
-  state.audio?.eat();
-  state.floats.push({ x: player.x, y: player.y - 30, text: '+20 hunger', color: '#9be37e', t: 1 });
-}
-
-function eatMeal(state) {
-  const { player } = state;
-  if ((player.inv.meal || 0) > 0) {
-    player.inv.meal -= 1;
-    player.hunger = clamp(player.hunger + 70, 0, CONFIG.playerMaxHunger);
-    player.health = clamp(player.health + 15, 0, CONFIG.playerMaxHealth);
-    player.eatFlashT = 0.5;
-    state.audio?.eat();
-    state.floats.push({ x: player.x, y: player.y - 30, text: '+70 hunger  +15 health', color: '#9be37e', t: 1.2 });
-  } else if ((player.inv.stew || 0) > 0) {
-    player.inv.stew -= 1;
-    player.hunger = clamp(player.hunger + 90, 0, CONFIG.playerMaxHunger);
-    player.health = clamp(player.health + 25, 0, CONFIG.playerMaxHealth);
-    player.eatFlashT = 0.5;
-    state.audio?.eat();
-    state.floats.push({ x: player.x, y: player.y - 30, text: '+90 hunger  +25 health', color: '#ffb08a', t: 1.2 });
-  }
-}
-
-function relightTorch(state) {
-  const { player, world } = state;
-  if (player.torchLit) return;
-  if ((player.inv.fiber || 0) <= 0) {
-    setMessage(world, 'No fiber — gather pale grass tufts to relight a torch.');
+function craftRecipe(state, recipe) {
+  const player = state.player;
+  const fire = nearFire(state, 170);
+  if (!canCraft(player, recipe, !!fire)) {
+    if (recipe.requires === 'fire' && !fire) setMessage(state.world, 'That must be cooked at a lit campfire.', 3);
+    else if (recipe.requires === 'spear' && !player.hasSpear) setMessage(state.world, 'You need an Ember Spear first.', 3);
+    else setMessage(state.world, `Not enough for ${recipe.name}.`, 3);
     return;
   }
-  player.inv.fiber -= 1;
-  player.torchLit = true;
-  player.torchFuel = CONFIG.torchBurnSeconds;
-  state.audio?.craft();
-  setMessage(world, 'Torch relit. Its glow keeps the wisps back.');
-}
-
-function feedFire(state, dt) {
-  const { player, world } = state;
-  const fire = nearestFire(world, player.x, player.y, 110);
-  if (!fire) return;
-  state.feedAcc = (state.feedAcc || 0) + dt;
-  if (state.feedAcc >= 0.8) {
-    state.feedAcc = 0;
-    if ((player.inv.wood || 0) <= 0) {
-      setMessage(world, 'No wood left to feed the fire.');
-      return;
-    }
-    player.inv.wood -= 1;
-    fire.fuel = Math.min(CONFIG.fireMaxFuel, fire.fuel + CONFIG.fireFuelPerWood);
-    state.audio?.feed();
-    state.floats.push({ x: fire.x, y: fire.y - 34, text: '+25s fire', color: '#ffb347', t: 1 });
-  }
-}
-
-export function tryCraft(state, id) {
-  const { player, world } = state;
-  const recipe = recipeById(id);
-  if (!recipe) return false;
-  if (recipe.once && ((id === 'axe' && player.hasAxe) || (id === 'spear' && player.hasSpear))) {
-    setMessage(world, `You already carry a ${recipe.name}.`);
-    return false;
-  }
-  if (recipe.needs === 'campfire' && !nearestFire(world, player.x, player.y, 130)) {
-    setMessage(world, `${recipe.name} must be cooked at a lit campfire — stand close to one.`);
-    return false;
-  }
-  if (!canAfford(player.inv, recipe.cost)) {
-    setMessage(world, `Need more: ${Object.entries(recipe.cost).filter(([k, n]) => (player.inv[k] || 0) < n).map(([k, n]) => `${n - (player.inv[k] || 0)} ${k}`).join(', ')}.`);
-    return false;
-  }
-  payCost(player.inv, recipe.cost);
+  payCost(player, recipe);
   player.crafted += 1;
-  state.audio?.craft();
-  applyCraft(state, recipe);
-  checkObjectives(state);
+  sfx.craft(state.audio);
+  if (recipe.place) {
+    const ax = player.x + Math.cos(player.angle) * 74;
+    const ay = player.y + Math.sin(player.angle) * 74;
+    if (recipe.place === 'fire') {
+      state.world.fires.push({ x: ax, y: ay, fuel: CONFIG.fireStartFuel, flicker: 0 });
+      floatText(state, ax, ay - 30, 'Campfire built!', '#ffb347');
+    } else if (recipe.place === 'shelter') {
+      state.world.shelters.push({ x: ax, y: ay });
+      floatText(state, ax, ay - 30, 'Lean-to built!', '#ffb347');
+    } else if (recipe.place === 'snare') {
+      state.world.snares.push({ x: ax, y: ay, armed: true });
+      floatText(state, ax, ay - 30, 'Snare set!', '#ffb347');
+    } else if (recipe.place === 'collector') {
+      state.world.collectors.push({ x: ax, y: ay, water: 0 });
+      floatText(state, ax, ay - 30, 'Rain Collector built!', '#ffb347');
+    } else if (recipe.place === 'palisade') {
+      state.world.palisades.push({ x: ax, y: ay, hp: CONFIG.palisadeHealth });
+      floatText(state, ax, ay - 30, 'Palisade raised!', '#ffb347');
+    } else if (recipe.place === 'spikes') {
+      state.world.spikes.push({ x: ax, y: ay, armed: true });
+      floatText(state, ax, ay - 30, 'Spikes hidden!', '#ffb347');
+    }
+    player.built += 1;
+    sfx.build(state.audio);
+    setMessage(state.world, `${recipe.name} built — the Hollow is a little safer.`, 4);
+    return;
+  }
+  if (recipe.id === 'axe') { player.hasAxe = true; setMessage(state.world, 'Stone Axe crafted — gathering is twice as fast.', 4); }
+  else if (recipe.id === 'torch') { player.torchLit = true; player.torchFuel = CONFIG.torchBurnSeconds; setMessage(state.world, 'Pine Torch lit — wisps keep their distance.', 4); }
+  else if (recipe.id === 'spear') { player.hasSpear = true; setMessage(state.world, 'Ember Spear crafted — swing with Space or click.', 4); }
+  else if (recipe.id === 'lance') { player.hasLance = true; setMessage(state.world, 'Thorn Lance! Longer reach, double damage.', 4); }
+  else if (recipe.usable) { addItem(player, recipe.id, 1); setMessage(state.world, `${recipe.name} ready — use it from the craft menu (8) or with C.`, 4); }
+  else { addItem(player, recipe.id, 1); setMessage(state.world, `${recipe.name} crafted.`, 3); }
+  floatText(state, player.x, player.y - 34, recipe.name, '#9fe08a');
+}
+
+function useUsable(state, id) {
+  const player = state.player;
+  const recipe = RECIPES.find((r) => r.id === id);
+  if (!recipe || !recipe.usable) return false;
+  if ((player.inv[id] || 0) < 1) return false;
+  addItem(player, id, -1);
+  if (recipe.heal) player.health = Math.min(100, player.health + recipe.heal);
+  if (recipe.hunger) player.hunger = Math.min(100, player.hunger + recipe.hunger);
+  if (recipe.thirst) player.thirst = Math.min(100, player.thirst + recipe.thirst);
+  if (recipe.curesSick) player.sickT = 0;
+  sfx.eat(state.audio);
+  floatText(state, player.x, player.y - 34, recipe.name, '#9fe08a');
   return true;
 }
 
-function applyCraft(state, recipe) {
-  const { player, world } = state;
-  const px = player.x + player.face * 44;
-  const py = player.y + 30;
-  switch (recipe.id) {
-    case 'axe':
-      player.hasAxe = true;
-      setMessage(world, 'Stone Axe crafted — gathering is twice as fast now.');
-      break;
-    case 'torch':
+function drinkWater(state) {
+  const player = state.player;
+  const collector = nearCollector(state);
+  if (collector && collector.water > 0) {
+    collector.water -= 1;
+    player.thirst = Math.min(100, player.thirst + 40);
+    sfx.drink(state.audio);
+    floatText(state, player.x, player.y - 34, '+40 thirst (clean)', '#8ad4ff');
+    return;
+  }
+  if ((player.inv.waterskin || 0) > 0) {
+    addItem(player, 'waterskin', -1);
+    player.thirst = Math.min(100, player.thirst + 40);
+    sfx.drink(state.audio);
+    floatText(state, player.x, player.y - 34, '+40 thirst (waterskin)', '#8ad4ff');
+    return;
+  }
+  const pond = state.world.pond;
+  const dx = pond.x - player.x;
+  const dy = pond.y - player.y;
+  if (dx * dx + dy * dy < (pond.r + 40) * (pond.r + 40)) {
+    player.thirst = Math.min(100, player.thirst + 30);
+    sfx.drink(state.audio);
+    if (Math.random() < 0.3) {
+      player.sickT = 20;
+      setMessage(state.world, 'The pond water was murky — you feel sick. Brew a Herbal Tonic.', 5);
+      floatText(state, player.x, player.y - 34, 'sick!', '#c98aff');
+    } else {
+      floatText(state, player.x, player.y - 34, '+30 thirst (murky)', '#8ad4ff');
+    }
+    return;
+  }
+  setMessage(state.world, 'No water here — find the pond, a collector, or a waterskin.', 3);
+}
+
+export function updatePlayer(state, dt) {
+  const player = state.player;
+  const world = state.world;
+  const input = state.input;
+
+  if (player.hurtT > 0) player.hurtT -= dt;
+  if (player.swingT > 0) player.swingT -= dt;
+  if (player.swingCd > 0) player.swingCd -= dt;
+  if (player.slowT > 0) player.slowT -= dt;
+  if (player.sickT > 0) {
+    player.sickT -= dt;
+    player.health -= CONFIG.sickDamagePerSecond * dt;
+  }
+
+  // --- Movement ---
+  let mx = 0;
+  let my = 0;
+  if (isDown(input, 'KeyA') || isDown(input, 'ArrowLeft')) mx -= 1;
+  if (isDown(input, 'KeyD') || isDown(input, 'ArrowRight')) mx += 1;
+  if (isDown(input, 'KeyW') || isDown(input, 'ArrowUp')) my -= 1;
+  if (isDown(input, 'KeyS') || isDown(input, 'ArrowDown')) my += 1;
+  const moving = mx !== 0 || my !== 0;
+  if (moving) {
+    const len = Math.hypot(mx, my);
+    mx /= len;
+    my /= len;
+    const sprint = (isDown(input, 'ShiftLeft') || isDown(input, 'ShiftRight')) && player.hunger > 5;
+    let speed = CONFIG.playerSpeed * (sprint ? CONFIG.playerSprintMultiplier : 1);
+    if (player.slowT > 0) speed *= CONFIG.croakerSlimeSlow;
+    player.x += mx * speed * dt;
+    player.y += my * speed * dt;
+    player.x = Math.max(40, Math.min(CONFIG.worldWidth - 40, player.x));
+    player.y = Math.max(40, Math.min(CONFIG.worldHeight - 40, player.y));
+    player.face = mx < 0 ? -1 : mx > 0 ? 1 : player.face;
+    if (sprint) player.hunger -= CONFIG.hungerDrainPerSecond * 0.8 * dt;
+    if (player.gatherTarget) { player.gatherTarget = null; player.gatherT = 0; }
+  }
+  // Aim follows the mouse (screen → world).
+  player.angle = Math.atan2(
+    input.mouse.y + state.camera.y - player.y,
+    input.mouse.x + state.camera.x - player.x,
+  );
+
+  // --- Vitals ---
+  const night = isNight(world);
+  player.hunger -= CONFIG.hungerDrainPerSecond * (night ? CONFIG.hungerDrainNightMultiplier : 1) * dt;
+  player.thirst -= CONFIG.thirstDrainPerSecond * (night ? CONFIG.thirstDrainNightMultiplier : 1) * dt;
+  if (player.hunger <= 0) { player.hunger = 0; player.health -= CONFIG.starveDamagePerSecond * dt; }
+  if (player.thirst <= 0) { player.thirst = 0; player.health -= CONFIG.dehydrateDamagePerSecond * dt; }
+  // Warmth: night and weather drain it; fire, torch and shelter give it back.
+  let warmthDelta = 0;
+  if (night) warmthDelta -= CONFIG.warmthDrainNightPerSecond;
+  if (world.weather === 'rain') warmthDelta -= CONFIG.warmthDrainRainPerSecond;
+  if (world.weather === 'storm') warmthDelta -= CONFIG.warmthDrainStormPerSecond;
+  if (world.weather === 'fog') warmthDelta -= CONFIG.warmthDrainFogPerSecond;
+  if (nearFire(state, 200)) warmthDelta += CONFIG.warmthNearFirePerSecond;
+  else if (player.torchLit) warmthDelta += CONFIG.warmthNearTorchPerSecond;
+  if (nearShelter(state)) warmthDelta += CONFIG.warmthInShelterPerSecond;
+  if (world.phase === 'day' && world.weather === 'clear') warmthDelta += 1.2;
+  player.warmth = Math.max(0, Math.min(100, player.warmth + warmthDelta * dt));
+  if (player.warmth <= 0) player.health -= CONFIG.coldDamagePerSecond * dt;
+  if (player.hunger > 60 && player.thirst > 60 && player.health > 0 && player.health < 100) {
+    player.health = Math.min(100, player.health + CONFIG.healthRegenFedPerSecond * dt);
+  }
+  if (nearShelter(state) && player.health < 100) {
+    player.health = Math.min(100, player.health + CONFIG.healthRegenNearShelter * dt);
+  }
+
+  // --- Gathering (E, channelled) ---
+  const node = nearestNode(state);
+  if (wasPressed(input, 'KeyE') && !state.showCraft && node) {
+    player.gatherTarget = node;
+    player.gatherT = 0;
+    player.gatherNeed = node.hits * (player.hasAxe ? 0.5 : 1) * 0.55;
+  }
+  if (player.gatherTarget && isDown(input, 'KeyE')) {
+    const target = player.gatherTarget;
+    const dx = target.x - player.x;
+    const dy = target.y - player.y;
+    if (dx * dx + dy * dy > CONFIG.gatherRange * CONFIG.gatherRange * 1.6) {
+      player.gatherTarget = null;
+      player.gatherT = 0;
+    } else {
+      player.gatherT += dt;
+      if (player.gatherT >= player.gatherNeed) {
+        const yields = nodeYield(target);
+        for (const [k, n] of Object.entries(yields)) addItem(player, k, n);
+        player.gathered += 1;
+        sfx.chop(state.audio);
+        burst(state, target.x, target.y, '#c9a86a', 7);
+        floatText(state, target.x, target.y - 26,
+          Object.entries(yields).map(([k, n]) => `+${n} ${k}`).join(' '), '#ffe9a8');
+        target.hits -= 1;
+        if (target.hits <= 0) {
+          world.nodes = world.nodes.filter((n) => n !== target);
+        }
+        player.gatherTarget = null;
+        player.gatherT = 0;
+      }
+    }
+  } else if (player.gatherTarget && !isDown(input, 'KeyE')) {
+    player.gatherTarget = null;
+    player.gatherT = 0;
+  }
+
+  // --- Spear / lance swing (Space or click) ---
+  if ((wasPressed(input, 'Space') || input.mouse.clicked)
+    && (player.hasSpear || player.hasLance) && player.swingCd <= 0 && !state.showCraft) {
+    player.swingT = 0.28;
+    player.swingAngle = player.angle;
+    player.swingCd = player.hasLance ? CONFIG.lanceCooldown : CONFIG.spearCooldown;
+    sfx.swing(state.audio);
+  }
+
+  // --- Craft menu ---
+  if (wasPressed(input, 'Tab')) {
+    state.showCraft = !state.showCraft;
+    sfx.click(state.audio);
+  }
+  if (state.showCraft) {
+    for (const recipe of RECIPES) {
+      if (wasPressed(input, `Digit${recipe.key}`) || wasPressed(input, `Key${recipe.key}`)) {
+        craftRecipe(state, recipe);
+      }
+    }
+    if (wasPressed(input, 'Digit8')) {
+      if (!useUsable(state, 'bandage') && !useUsable(state, 'tonic')) {
+        setMessage(state.world, 'No bandage or tonic in your pack.', 3);
+      }
+    }
+  }
+
+  // --- Eat / drink / feed / sleep (outside the craft menu) ---
+  if (!state.showCraft) {
+    if (wasPressed(input, 'KeyF') && (player.inv.berry || 0) > 0) {
+      addItem(player, 'berry', -1);
+      player.hunger = Math.min(100, player.hunger + 12);
+      player.thirst = Math.min(100, player.thirst + 6);
+      sfx.eat(state.audio);
+      floatText(state, player.x, player.y - 34, '+12 hunger', '#9fe08a');
+    }
+    if (wasPressed(input, 'KeyC')) {
+      if (!useUsable(state, 'stew') && !useUsable(state, 'meal')) {
+        setMessage(state.world, 'No cooked meal in your pack — cook at a campfire.', 3);
+      }
+    }
+    if (wasPressed(input, 'KeyX')) drinkWater(state);
+    if (wasPressed(input, 'KeyG')) {
+      const fire = nearFire(state, 170);
+      if (fire && (player.inv.wood || 0) > 0) {
+        addItem(player, 'wood', -1);
+        fire.fuel = Math.min(CONFIG.fireMaxFuel, fire.fuel + CONFIG.fireFuelPerWood);
+        sfx.build(state.audio);
+        floatText(state, fire.x, fire.y - 30, '+25 fuel', '#ffb347');
+      } else if (!fire) {
+        setMessage(state.world, 'No campfire near — build one first (craft menu, 5).', 3);
+      } else {
+        setMessage(state.world, 'No wood to feed the fire.', 3);
+      }
+    }
+    if (wasPressed(input, 'KeyR') && !player.torchLit && (player.inv.fiber || 0) > 0 && player.crafted > 0) {
+      addItem(player, 'fiber', -1);
       player.torchLit = true;
       player.torchFuel = CONFIG.torchBurnSeconds;
-      setMessage(world, 'Pine Torch lit — wisps will not come near its glow.');
-      break;
-    case 'campfire':
-      world.fires.push({ x: px, y: py, fuel: CONFIG.fireStartFuel, flicker: 0 });
-      setMessage(world, 'Campfire built! Wolves will not cross its glow. Feed it with wood (Q).');
-      break;
-    case 'shelter':
-      world.shelters.push({ x: px, y: py });
-      setMessage(world, 'Lean-to Shelter built — press Z beside it to sleep through the night.');
-      break;
-    case 'spear':
-      player.hasSpear = true;
-      setMessage(world, 'Ember Spear crafted — Space (or click) to swing it.');
-      break;
-    case 'meal':
-      addItem(player, 'meal', 1);
-      setMessage(world, 'Roast Meal cooked! Press C to eat it (+70 hunger, +15 health).');
-      break;
-    case 'stew':
-      addItem(player, 'stew', 1);
-      setMessage(world, 'Boar Stew cooked! Press C to eat it (+90 hunger, +25 health).');
-      break;
-    case 'bandage':
-      player.health = clamp(player.health + 30, 0, CONFIG.playerMaxHealth);
-      setMessage(world, 'Moss Bandage applied. +30 health.');
-      break;
-    case 'snare':
-      world.snares.push({ x: px, y: py, armed: true });
-      setMessage(world, 'Snare set — the next wolf to step on it is caught.');
-      break;
+      setMessage(state.world, 'Torch relit.', 3);
+    }
+    if (wasPressed(input, 'KeyZ') && nearShelter(state)) {
+      // Sleep: skip the rest of the night (or rest by day) at a price.
+      player.hunger = Math.max(0, player.hunger - CONFIG.sleepHungerCost);
+      player.thirst = Math.max(0, player.thirst - CONFIG.sleepThirstCost);
+      player.health = Math.min(100, player.health + CONFIG.sleepHeal);
+      state.mode = 'sleep';
+      state.sleepT = 0;
+      sfx.click(state.audio);
+      setMessage(world, 'You sleep beneath the lean-to…', 3);
+    }
   }
-  state.floats.push({ x: player.x, y: player.y - 34, text: recipe.name + '!', color: '#ffe9a8', t: 1.2 });
-}
 
-function trySleep(state) {
-  const { player, world } = state;
-  const shelter = nearestShelter(world, player.x, player.y, 110);
-  if (!shelter) {
-    setMessage(world, 'No shelter nearby — build a Lean-to (key 4) first.');
-    return;
-  }
-  if (world.phase !== 'night' && world.phase !== 'dusk') {
-    setMessage(world, 'You can only sleep away the night.');
-    return;
-  }
-  player.sleeping = true;
-  player.hunger = clamp(player.hunger - CONFIG.sleepHungerCost, 0, CONFIG.playerMaxHunger);
-  player.health = clamp(player.health + CONFIG.sleepHeal, 0, CONFIG.playerMaxHealth);
-  state.audio?.sleep();
-  setMessage(world, 'You sleep through the night under the lean-to…');
-}
+  // --- Objective chain (what the HUD teaches) ---
+  if (player.gathered === 0) state.lastObjective = 'Gather wood, stone and fiber (E near a node)';
+  else if (!player.hasAxe) state.lastObjective = 'Craft a Stone Axe (Tab, then 1)';
+  else if (player.crafted < 3) state.lastObjective = 'Craft a torch and a campfire before dark (Tab)';
+  else if (world.day < 2) state.lastObjective = 'Find the pond — thirst kills faster than hunger (X to drink)';
+  else if (player.built < 3) state.lastObjective = 'Build up your camp: shelter, collector, palisade (Tab)';
+  else if (!player.hasLance) state.lastObjective = 'Forge a Thorn Lance — the Hollow Stag comes on night 3';
+  else state.lastObjective = `Survive to dawn of day ${CONFIG.daysToWin + 1} — hold the Hollow`;
 
-// Objectives teach the loop and mark progress for the HUD.
-export const OBJECTIVES = [
-  { id: 'gather', text: 'Gather 6 resources (E near trees, rocks, bushes)' },
-  { id: 'axe', text: 'Craft a Stone Axe (key 1)' },
-  { id: 'fire', text: 'Build a Campfire (key 3) before dark' },
-  { id: 'spear', text: 'Craft an Ember Spear (key 5)' },
-  { id: 'night', text: 'Survive your first night' },
-  { id: 'shelter', text: 'Build a Shelter (key 4) and sleep, or endure' },
-  { id: 'win', text: 'Survive 3 nights to win' },
-];
-
-export function currentObjective(state) {
-  const { player, world } = state;
-  if (player.gathered < 6) return OBJECTIVES[0];
-  if (!player.hasAxe) return OBJECTIVES[1];
-  if (world.fires.length === 0) return OBJECTIVES[2];
-  if (!player.hasSpear) return OBJECTIVES[3];
-  if (world.day === 1 && world.phase !== 'dawn') return OBJECTIVES[4];
-  if (world.shelters.length === 0 && world.day < 3) return OBJECTIVES[5];
-  return OBJECTIVES[6];
-}
-
-function checkObjectives(state) {
-  // Objectives are derived live in currentObjective; this hook exists so
-  // kills/crafts can trigger a chime when a milestone passes.
-  const obj = currentObjective(state);
-  if (state.lastObjective !== obj.id) {
-    if (state.lastObjective) state.audio?.objective();
-    state.lastObjective = obj.id;
+  if (player.health <= 0) {
+    player.health = 0;
+    state.mode = 'dead';
+    sfx.lose(state.audio);
   }
 }
