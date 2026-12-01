@@ -1,39 +1,97 @@
-// Emberfall tuning: every number the rules use lives here, so a balance pass
-// touches one file and nothing else.
-export const WORLD_W = 2400;
-export const WORLD_H = 1800;
-export const VIEW_W = 1280;
-export const VIEW_H = 720;
+// config.js — every tuning number for Ashen Vale in one place.
+// Day/night lengths, costs, damage, speeds and spawn rates live here so the
+// balance can be read (and changed) without touching the game logic.
+export const CONFIG = {
+  worldWidth: 2600,
+  worldHeight: 1800,
+  viewWidth: 1280,
+  viewHeight: 720,
 
-export const STEP = 1 / 60;
-export const PLAYER_SPEED = 215;
-export const PLAYER_RADIUS = 16;
-export const GATHER_RANGE = 64;
-export const GATHER_COOLDOWN = 0.35;
+  // A full day: daylight to gather, dusk as a warning, night when the hunt
+  // begins, dawn as the reward for surviving.
+  dayLength: 75,
+  duskLength: 12,
+  nightLength: 60,
+  dawnLength: 10,
+  daysToWin: 3,
 
-// One full day is 150 s: 90 s of daylight to gather and build, 60 s of night
-// when the Gloomwolves come out. Night is when the fire matters.
-export const DAY_LENGTH = 150;
-export const DAY_FRACTION = 0.6; // first 60% of the cycle is day
-export const DAYS_TO_WIN = 3;
+  playerSpeed: 210,
+  playerSprintMultiplier: 1.45,
+  playerRadius: 16,
+  playerMaxHealth: 100,
+  playerMaxHunger: 100,
+  hungerDrainPerSecond: 0.55,
+  hungerDrainNightMultiplier: 1.6,
+  hungerDrainSprintMultiplier: 1.8,
+  starveDamagePerSecond: 3,
+  healthRegenNearShelter: 1.2,
 
-export const HUNGER_DRAIN = 0.28; // per second while playing
-export const STARVE_DAMAGE = 1.6; // hp per second at 0 hunger
-export const WOLF_DAMAGE = 9;
-export const WOLF_HP = 100;
-export const SPEAR_DAMAGE = 34;
-export const SPEAR_RANGE = 86;
-export const SWING_TIME = 0.32;
-export const SWING_COOLDOWN = 0.45;
-export const FIRE_LIGHT_RADIUS = 190;
-export const PLAYER_LIGHT_RADIUS = 120;
-export const FIRE_FUEL_DRAIN = 0.55; // per second
-export const FIRE_FUEL_MAX = 100;
+  // Gathering: base hits per node, axe halves the work.
+  gatherHitsTree: 3,
+  gatherHitsRock: 3,
+  gatherHitsBush: 1,
+  gatherHitsFiber: 1,
+  gatherHitsMushroom: 1,
+  gatherRange: 64,
+  axeSpeedMultiplier: 2,
 
-export const RECIPES = {
-  campfire: { wood: 5, stone: 3, label: 'Campfire', key: '1', hint: 'light that holds the wolves back' },
-  spear: { wood: 3, fiber: 2, label: 'Ember Spear', key: '2', hint: '34 damage, 3 hits fells a wolf' },
-  meal: { berry: 3, label: 'Roast Berry Meal', key: '3', hint: 'needs a lit campfire nearby · +60 hunger, +10 health' },
+  // Campfire: light radius, fuel seconds per wood, wolves will not cross in.
+  fireLightRadius: 280,
+  fireFuelPerWood: 25,
+  fireStartFuel: 60,
+  fireMaxFuel: 240,
+  torchLightRadius: 190,
+  torchBurnSeconds: 100,
+
+  // Shelter: sleeping skips the night but costs hunger; standing near it heals.
+  sleepHungerCost: 30,
+  sleepHeal: 25,
+
+  // Creatures.
+  wolfHealth: 3,
+  wolfSpeed: 150,
+  wolfDamage: 9,
+  wolfAttackCooldown: 1.1,
+  wolfNightSpawnInterval: 7,
+  wolfMaxNight: 7,
+  wispHealth: 1,
+  wispSpeed: 120,
+  wispBoltDamage: 4,
+  wispBoltHungerDrain: 6,
+  wispNightSpawnInterval: 11,
+  wispMaxNight: 4,
+  boarHealth: 2,
+  boarSpeed: 95,
+  boarChargeSpeed: 260,
+  boarDamage: 12,
+  boarDayMax: 3,
+
+  // Combat.
+  spearRange: 78,
+  spearArc: 1.15,
+  spearCooldown: 0.42,
+  spearDamage: 1,
+  snareTriggerRadius: 46,
+
+  // Weather: rain starts on day 2+, fog rolls in at dawn.
+  rainChancePerDay: 0.55,
+  rainMinLength: 18,
+  rainMaxLength: 34,
+  rainFireDrainMultiplier: 2,
 };
 
-export const BEST_KEY = 'emberfall-best-days';
+// Resource kinds the player can carry.
+export const RESOURCES = ['wood', 'stone', 'fiber', 'berry', 'mushroom', 'flint', 'meat'];
+
+export const RESOURCE_LABEL = {
+  wood: 'Wood',
+  stone: 'Stone',
+  fiber: 'Fiber',
+  berry: 'Berry',
+  mushroom: 'Mushroom',
+  flint: 'Flint',
+  meat: 'Meat',
+};
+
+// Inventory slots shown in the HUD, in order.
+export const INVENTORY_SLOTS = ['wood', 'stone', 'fiber', 'berry', 'mushroom', 'flint', 'meat', 'meal'];
